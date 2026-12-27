@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 from typing import Any, Dict, List
 
 from .domain import Source
 
+# 源码运行时 APP_DIR 是工程根；打包成 exe 后资源在 PyInstaller 的解包目录，
+# 而设置/数据库必须放在 exe 旁边（可写、可备份），不能写进临时解包目录。
 APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DATA_DIR = APP_DIR
+if getattr(sys, "frozen", False):
+    DATA_DIR = os.environ.get("JUHE_DATA_DIR") or os.path.dirname(os.path.abspath(sys.executable))
+else:
+    DATA_DIR = os.environ.get("JUHE_DATA_DIR") or APP_DIR
+os.makedirs(DATA_DIR, exist_ok=True)
 SETTINGS_FILE = os.path.join(DATA_DIR, "juhe_settings.json")
 SOURCES_FILE = os.path.join(DATA_DIR, "jy_sources.json")
 JOBS_FILE = os.path.join(DATA_DIR, "juhe_jobs.json")
@@ -20,7 +27,7 @@ CONTENT_FILE = os.path.join(DATA_DIR, "juhe_content.db")
 HEALTH_FILE = os.path.join(DATA_DIR, "juhe_source_health.json")
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
-    "out": os.path.join(APP_DIR, "downloads"),
+    "out": os.path.join(DATA_DIR, "downloads"),
     "quality": "自动（最高）",
     "jobs": 8,
     "max_tasks": 2,
@@ -79,7 +86,7 @@ class Settings:
     @property
     def out_dir(self) -> str:
         out = os.path.expandvars(str(self._data.get("out") or ""))
-        return out or os.path.join(APP_DIR, "downloads")
+        return out or os.path.join(DATA_DIR, "downloads")
 
     @property
     def quality(self) -> str:

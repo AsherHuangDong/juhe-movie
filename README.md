@@ -9,21 +9,44 @@
 
 ## 运行
 
+### 便携版（推荐给普通使用）
+
+从 GitHub Releases 下载 `聚合影库-4.0.0-win64.zip`，解压到**可写目录**（不要放
+`Program Files`），双击 `聚合影库.exe`。设置、历史、内容库、片源体检和下载任务都保存在
+exe 同目录；换机时连同这些文件一起复制即可。
+
+### 源码运行
+
 ```powershell
-# 首次安装依赖
-C:\Users\黄东\AppData\Local\Programs\Python\Python312\python.exe -m pip install -r requirements.txt
+# Python 3.12
+python -m pip install -r requirements.txt
 
 # 启动（无控制台窗口）
-C:\Users\黄东\AppData\Local\Programs\Python\Python312\pythonw.exe D:\tools\youzi-dl\juhe_app.py
+pythonw juhe_app.py
+
+# 版本 / 打包自检
+python juhe_app.py --version
+python juhe_app.py --self-test
 ```
 
 桌面 / 任务栏快捷方式「聚合影库」已指向 `juhe_app.py`；`启动界面.bat` 同样走新入口。两条快捷方式均写入 `JuheMovie.Native.Qt` AppUserModelID 和 `juhe.ico`，代码更新时不重建快捷方式，任务栏固定项继续使用客户端图标。
 
 依赖：
 - Python 3.12
-- PySide6 ≥ 6.6（QtMultimedia 的 FFmpeg 后端，HLS + AES-128 由 FFmpeg 负责）
-- requests、pycryptodome（野果接口解密）
+- PySide6 6.12.1（QtMultimedia 的 FFmpeg 后端，HLS + AES-128 由 FFmpeg 负责）
+- requests 2.32.4、pycryptodome 3.23.0（野果接口解密）
 - FFmpeg 可执行文件（下载后封装 mp4；工程默认使用 `D:\ffmpeg-8.0.1-full_build\bin\ffmpeg.exe`，也支持 PATH）
+
+### 构建便携包
+
+```powershell
+python -m pip install -r requirements-dev.txt
+pwsh -File scripts\build.ps1
+```
+
+脚本会先跑单元测试，再用 `juhe.spec` 打 one-dir 包，执行 `聚合影库.exe --self-test`，
+最后生成 `release\聚合影库-4.0.0-win64.zip` 和 `.sha256`。GitHub Actions 在推送
+`v*` 标签时自动构建并发布 Release。
 
 ---
 
@@ -215,6 +238,8 @@ python -m unittest discover -s tests -v
 
 `tests/test_content_graph.py` 覆盖：标题别名归并、`work/season/episode` 身份、旧版
 `juhe_history.db` 迁移、按 work_id 续播、追更管家成片与本地下载按作品聚合。
+`tests/test_playback.py` 覆盖解析缓存 TTL/LRU；`tests/test_health.py` 覆盖片源契约与跳过；
+`tests/test_diagnostics.py` 覆盖诊断快照不含密钥。
 
 ---
 

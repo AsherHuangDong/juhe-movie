@@ -12,6 +12,7 @@ from typing import Dict
 from .config import (APP_DIR, CONTENT_FILE, DATA_DIR, HEALTH_FILE, HISTORY_FILE,
                      JOBS_FILE, SETTINGS_FILE, SOURCES_FILE)
 from .health import SourceHealthStore
+from .version import VERSION
 
 
 def _json(path: str, default):
@@ -80,6 +81,7 @@ def collect(settings) -> dict:
 
     return {
         "generated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "app_version": VERSION,
         "app_dir": APP_DIR,
         "data_dir": DATA_DIR,
         "files": {

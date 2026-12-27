@@ -23,6 +23,7 @@ from ..domain import CatalogItem, Episode, TitleDetail
 from ..history import HistoryEntry, HistoryStore, normalize_title
 from ..health import SourceHealthStore, health_text, health_tip, probe_sources
 from ..net import human_size
+from ..version import version_text
 from . import images
 from .async_task import run_async
 from .layout import FlowWidget
@@ -1818,7 +1819,7 @@ class SettingsPage(QWidget):
         root.addLayout(acts)
 
         about = QLabel(
-            "聚合影库 4.0 · 原生桌面客户端\n"
+            f"{version_text()} · 原生桌面客户端\n"
             "界面与播放器全部自绘（PySide6 + QtMultimedia），不含任何网页容器；\n"
             "片源解析走站点自身接口与直链，不绕过付费墙与 DRM。"
         )

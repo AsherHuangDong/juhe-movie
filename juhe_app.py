@@ -3,6 +3,8 @@
 用法：
     pythonw juhe_app.py        # 无控制台窗口运行
     python  juhe_app.py        # 调试
+    python  juhe_app.py --version
+    python  juhe_app.py --self-test
 """
 
 from __future__ import annotations
@@ -19,7 +21,48 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 
+def _self_test() -> int:
+    """打包后自检：核心模块、数据目录和片源适配器都能加载。"""
+    import tempfile
+
+    import Crypto
+    import PySide6
+    import requests
+
+    from juhe.config import DATA_DIR
+    from juhe.version import VERSION
+
+    import jy_core  # noqa: F401
+    import juhe_discover  # noqa: F401
+    import youzi_api  # noqa: F401
+    import youzi_dl  # noqa: F401
+    from juhe import content, diagnostics, health, history, playback  # noqa: F401
+    from juhe.sites.modules import yeguo, youzi  # noqa: F401
+    from juhe.ui import player  # noqa: F401
+
+    probe = os.path.join(DATA_DIR, ".juhe_write_test")
+    with open(probe, "w", encoding="utf-8") as fh:
+        fh.write("ok")
+    os.remove(probe)
+    print(f"聚合影库 {VERSION}")
+    print(f"PySide6 {PySide6.__version__}")
+    print(f"requests {requests.__version__}")
+    print(f"pycryptodome {Crypto.__version__}")
+    print(f"data_dir {DATA_DIR}")
+    print("self-test ok")
+    return 0
+
+
 def main() -> int:
+    args = set(sys.argv[1:])
+    from juhe.version import APP_NAME, VERSION
+
+    if "--version" in args:
+        print(f"{APP_NAME} {VERSION}")
+        return 0
+    if "--self-test" in args:
+        return _self_test()
+
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication
@@ -32,8 +75,9 @@ def main() -> int:
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication(sys.argv)
-    app.setApplicationName("聚合影库")
-    app.setApplicationDisplayName("聚合影库")
+    app.setApplicationName(APP_NAME)
+    app.setApplicationVersion(VERSION)
+    app.setApplicationDisplayName(APP_NAME)
     app.setOrganizationName("juhe")
     icon_path = os.path.join(HERE, "juhe.ico")
     if os.path.exists(icon_path):

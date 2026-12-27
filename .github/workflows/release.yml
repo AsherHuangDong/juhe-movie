@@ -1,0 +1,44 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install build dependencies
+        run: python -m pip install -r requirements-dev.txt
+      - name: Build portable package
+        shell: pwsh
+        run: ./scripts/build.ps1
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: juhe-windows-x64
+          path: |
+            release/*.zip
+            release/*.sha256
+          if-no-files-found: error
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $assets = Get-ChildItem -LiteralPath release -File |
+            Where-Object { $_.Extension -in ".zip", ".sha256" } |
+            ForEach-Object { $_.FullName }
+          gh release create $tag @assets --title "聚合影库 $tag" --generate-notes
