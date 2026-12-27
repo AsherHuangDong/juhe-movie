@@ -15,6 +15,7 @@ SETTINGS_FILE = os.path.join(DATA_DIR, "juhe_settings.json")
 SOURCES_FILE = os.path.join(DATA_DIR, "jy_sources.json")
 JOBS_FILE = os.path.join(DATA_DIR, "juhe_jobs.json")
 CONFIG_FILE = os.path.join(DATA_DIR, "juhe_config.json")
+HISTORY_FILE = os.path.join(DATA_DIR, "juhe_history.db")
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "out": os.path.join(APP_DIR, "downloads"),

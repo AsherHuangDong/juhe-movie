@@ -14,9 +14,11 @@ from ..catalog import CatalogService
 from ..config import APP_DIR, Settings
 from ..domain import PlaySpec
 from ..downloads import DownloadManager
+from ..history import HistoryStore
 from ..net import UA
 from .pages import DetailPage, DiscoverPage, DownloadsPage, LibraryPage, SettingsPage, SourcesPage
 from .player import PlayerPage
+from .async_task import run_async
 from .theme import C, QSS
 
 ICON = os.path.join(APP_DIR, "juhe.ico")
@@ -80,6 +82,7 @@ class MainWindow(QMainWindow):
         self.settings = settings or Settings()
         self.catalog = CatalogService(self.settings)
         self.manager = DownloadManager(self.settings, self.catalog, self)
+        self.history = HistoryStore()
 
         self.setWindowTitle("聚合影库")
         if os.path.exists(ICON):
@@ -99,9 +102,9 @@ class MainWindow(QMainWindow):
         root.addWidget(self.stack, 1)
         self.setCentralWidget(central)
 
-        self.discover = DiscoverPage(self.catalog)
-        self.detail = DetailPage(self.catalog)
-        self.player = PlayerPage(self.catalog)
+        self.discover = DiscoverPage(self.catalog, self.history)
+        self.detail = DetailPage(self.catalog, self.history)
+        self.player = PlayerPage(self.catalog, self.history)
         self.downloads = DownloadsPage(self.manager)
         self.library = LibraryPage(self.settings)
         self.sources = SourcesPage(self.settings)
@@ -120,6 +123,7 @@ class MainWindow(QMainWindow):
         # 发现 → 详情
         self.discover.openItem.connect(self._open_detail)
         self.discover.playLink.connect(self._play_link)
+        self.discover.resumeItem.connect(self._resume_from_history)
         self.detail.backRequested.connect(lambda: self._go(self.discover, "discover"))
         self.detail.playSeries.connect(self._play_series)
         self.detail.downloadEpisodes.connect(self._add_episodes)
@@ -156,10 +160,12 @@ class MainWindow(QMainWindow):
             self._set_player_fullscreen(False)
         if key in self.sidebar.buttons:
             self.sidebar.buttons[key].setChecked(True)
-        if self._current_route == "player":
+        if self._current_route == "player" and key != "player":
             self.player.stop()
         self._current_route = key
         self.stack.setCurrentWidget(page)
+        if key == "discover":
+            self.discover.reload_history()
 
     def _open_detail(self, source_id: str, url: str) -> None:
         self._last_detail = (source_id, url)
@@ -169,6 +175,32 @@ class MainWindow(QMainWindow):
         for b in self.sidebar.buttons.values():
             b.setChecked(False)
         self.sidebar.group.setExclusive(True)
+
+    def _resume_from_history(self, source_id: str, detail_url: str,
+                             episode_index: int, position_ms: int) -> None:
+        if not detail_url:
+            self._toast("这条记录缺少详情页地址，请从详情页继续")
+            return
+
+        def work():
+            return self.catalog.detail(source_id, detail_url)
+
+        def ok(detail: object) -> None:
+            d = detail  # type: ignore[assignment]
+            episodes = getattr(d, "all_episodes", []) or []
+            if not episodes:
+                self._toast("没有拿到可播放的剧集")
+                return
+            idx = max(0, min(int(episode_index), len(episodes) - 1))
+            self.detail.show_detail(d, source_id, detail_url)  # type: ignore[arg-type]
+            self.player.play_series(d, source_id, idx,  # type: ignore[arg-type]
+                                    resume_ms=max(0, int(position_ms)) or None)
+            self._go(self.player, "player")
+
+        def bad(msg: str) -> None:
+            self._toast(f"继续观看加载失败：{msg}")
+
+        run_async(work, ok, bad)
 
     def _play_series(self, detail: object, source_id: str, index: int) -> None:
         self.player.play_series(detail, source_id, index)  # type: ignore[arg-type]
@@ -195,7 +227,10 @@ class MainWindow(QMainWindow):
         if self.player.is_fullscreen():
             self._set_player_fullscreen(False)
             return
+        self.discover.reload_history()
+        self.player.stop()
         if self.detail.detail:
+            self.detail.refresh()
             self._go(self.detail, "detail")
         else:
             self._go(self.discover, "discover")
@@ -244,6 +279,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------- 其它
     def _sources_changed(self) -> None:
         self.catalog.refresh()
+        self.detail.invalidate_same_cache()
         self.discover.invalidate_cache()
         self.discover.reload(1)
 

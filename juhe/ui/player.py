@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (QAbstractButton, QApplication, QFrame, QGridLayou
                                QSizePolicy, QSlider, QToolButton, QVBoxLayout, QWidget)
 
 from ..domain import Episode, PlaySpec, TitleDetail
+from ..history import HistoryStore, format_clock
 from ..net import StreamServer
 from .async_task import run_async
 from .theme import C
@@ -825,10 +826,12 @@ class PlayerPage(QWidget):
     downloadRequested = Signal(object, str)
     toast = Signal(str)
     fullscreenRequested = Signal(bool)
+    historySaved = Signal()
 
-    def __init__(self, catalog, parent=None) -> None:
+    def __init__(self, catalog, history: Optional[HistoryStore] = None, parent=None) -> None:
         super().__init__(parent)
         self.catalog = catalog
+        self.history = history or HistoryStore()
         self.detail: Optional[TitleDetail] = None
         self.source_id = ""
         self.index = 0
@@ -842,6 +845,9 @@ class PlayerPage(QWidget):
         self._loading = False
         self._cache_key = ""
         self._local_media = False
+        self._resume_override: Optional[int] = None
+        self._last_history_save = 0.0
+        self._history_key = ""
 
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
@@ -981,8 +987,8 @@ class PlayerPage(QWidget):
                           ("Right", lambda: self._skip(10_000)),
                           ("Up", lambda: self._nudge_volume(5)),
                           ("Down", lambda: self._nudge_volume(-5)),
-                          ("Home", lambda: self.player.setPosition(0)),
-                          ("End", lambda: self.player.setPosition(max(0, self.player.duration() - 1))),
+                          ("Home", lambda: self._seek_to(0)),
+                          ("End", lambda: self._seek_to(max(0, self.player.duration() - 1))),
                           ("M", self.toggle_mute),
                           ("F", lambda: self.set_fullscreen(not self._full)),
                           ("F11", lambda: self.set_fullscreen(not self._full)),
@@ -997,7 +1003,13 @@ class PlayerPage(QWidget):
         self._pending_seek = 0
 
     # ------------------------------------------------------------- 播放入口
-    def play_series(self, detail: TitleDetail, source_id: str, start: int = 0, line: int = 0) -> None:
+    def play_series(self, detail: TitleDetail, source_id: str, start: int = 0,
+                    line: int = 0, resume_ms: Optional[int] = None) -> None:
+        # 换作品前先把上一部/上一集的进度落盘；随后清掉旧 spec，防止 _load
+        # 把“新详情 + 旧媒体”写成一条错误记录。
+        self._save_progress(force=True)
+        self.spec = None
+        self._resume_override = resume_ms
         self.detail = detail
         self.source_id = source_id
         self.line = line
@@ -1011,7 +1023,12 @@ class PlayerPage(QWidget):
         self._load(start)
 
     def play_direct(self, spec: PlaySpec, title: str) -> None:
+        self._save_progress(force=True)
+        self.spec = None
         self.detail = None
+        self._resume_override = None
+        self._history_key = ""
+        self._pending_seek = 0
         self.rail.refresh(None, 0)
         link = spec.url if spec.url.startswith(("http://", "https://")) else ""
         self.setProperty("copyLink", link)
@@ -1021,6 +1038,25 @@ class PlayerPage(QWidget):
         self.subtitle.setText("")
         self._prepare_new_media()
         self._apply_spec(spec)
+
+    def _save_progress(self, force: bool = False, position: Optional[int] = None) -> None:
+        """定时落盘播放进度；没有真实时长/位置时不写假数据。"""
+        if not self.detail or not self.spec:
+            return
+        try:
+            pos = int(self.player.position() if position is None else position)
+            dur = int(self.player.duration())
+        except Exception:
+            return
+        if pos <= 0 or dur <= 0:
+            return
+        now = time.monotonic()
+        if not force and now - self._last_history_save < 5.0:
+            return
+        key = self.history.save(self.detail, self.source_id, self.index, pos, dur)
+        if key:
+            self._last_history_save = now
+            self._history_key = key
 
     def _copy_link(self) -> None:
         url = ""
@@ -1060,6 +1096,7 @@ class PlayerPage(QWidget):
     def _on_first_frame(self) -> None:
         if self._loading:
             self._finish_loading()
+        self._apply_pending_seek()
 
     def _sync_center(self) -> None:
         """中央图标：加载 > 暂停；播放中不再显示中央暂停图标。
@@ -1087,8 +1124,16 @@ class PlayerPage(QWidget):
         if not episodes:
             self._show_hint("这部作品没有可播放的剧集")
             return
+        # 同一条详情内切集/换线路：先把当前真实位置存下来，再进入下一集。
+        if self.spec:
+            self._save_progress(force=True)
         self.index = max(0, min(index, len(episodes) - 1))
         ep = episodes[self.index]
+        resume = self._resume_override
+        self._resume_override = None
+        if resume is None:
+            resume = self.history.resume_position(self.detail, self.source_id, self.index)
+        self._pending_seek = max(0, int(resume or 0))
         self.setProperty("copyLink", ep.url)
         self.title.setProperty("copyLink", ep.url)
         self.rail.set_current(self.index)
@@ -1224,12 +1269,14 @@ class PlayerPage(QWidget):
                 self.player.play()
 
     def _skip(self, ms: int) -> None:
+        self._pending_seek = 0
         dur = self.player.duration()
         pos = max(0, min(self.player.position() + ms, dur or 0))
         self.player.setPosition(pos)
 
     def _seek_to(self, value: int) -> None:
         self._dragging = False
+        self._pending_seek = 0
         self.player.setPosition(value)
 
     def _on_scrub(self, on: bool) -> None:
@@ -1294,11 +1341,27 @@ class PlayerPage(QWidget):
         self.controls.set_times(pos, self.player.duration())
         # 位置变化时同步刷新缓冲区间；有些后端不会持续发 bufferProgressChanged。
         self._sync_buffer()
+        self._save_progress()
 
     def _on_duration(self, dur: int) -> None:
         self.controls.seek.set_range(max(0, dur))
         self.controls.set_times(self.player.position(), dur)
         self._sync_buffer()
+        if self._pending_seek > 0 and dur > 1000:
+            # duration 已知不代表已经可 seek，等 LoadedMedia/首帧再跳到上次位置。
+            QTimer.singleShot(0, self._apply_pending_seek)
+
+    def _apply_pending_seek(self) -> None:
+        if self._pending_seek <= 0:
+            return
+        dur = self.player.duration()
+        if dur <= 1000:
+            return
+        target = min(self._pending_seek, max(0, dur - 1000))
+        self._pending_seek = 0
+        if 3000 <= target < dur * 0.95:
+            self.player.setPosition(target)
+            self.toast.emit(f"已续播到 {format_clock(target)}")
 
     def _sync_buffer(self, _progress=None) -> None:
         """把真实的预加载数据画到进度条：HLS 用代理已连续缓存的时长。"""
@@ -1348,14 +1411,19 @@ class PlayerPage(QWidget):
             # 只让“已经在显示”的控制条按正常节奏自动隐藏；不因播放/暂停强制弹出或消失。
             if self.controls.isVisible():
                 self._schedule_hide()
+        elif state == QMediaPlayer.PausedState:
+            self._save_progress(force=True)
         self._sync_center()
 
     def _on_media_status(self, status) -> None:
         if status == QMediaPlayer.BufferingMedia:
             self.status.setText("")
-        elif status == QMediaPlayer.BufferedMedia:
+        elif status in (QMediaPlayer.LoadedMedia, QMediaPlayer.BufferedMedia):
             self.status.setText("")
+            QTimer.singleShot(0, self._apply_pending_seek)
         elif status == QMediaPlayer.EndOfMedia:
+            # 结束瞬间部分后端会把 position 归零，用 duration 明确标记已看完。
+            self._save_progress(force=True, position=self.player.duration())
             if self.detail and self.index + 1 < len(self.detail.all_episodes):
                 self._step(1)
             else:
@@ -1544,11 +1612,13 @@ class PlayerPage(QWidget):
         if self._full:
             self.set_fullscreen(False)
             return
-        self.player.stop()
+        self.stop()
         self.backRequested.emit()
 
     def stop(self) -> None:
+        self._save_progress(force=True)
         self.player.stop()
+        self._loading = False
 
     def keyPressEvent(self, ev) -> None:  # noqa: N802
         key = ev.key()

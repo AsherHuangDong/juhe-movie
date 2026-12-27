@@ -4,6 +4,8 @@ juhe_cache/
 downloads/
 juhe_jobs.json
 juhe_settings.json
+juhe_history.db
+juhe_history.db-*
 jy_state.json
 *.log
 

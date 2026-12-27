@@ -7,7 +7,7 @@ from collections import OrderedDict
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDialog,
@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComb
 from .. import library as lib
 from ..config import Settings
 from ..domain import CatalogItem, Episode, TitleDetail
+from ..history import HistoryEntry, HistoryStore, normalize_title
 from ..net import human_size
 from . import images
 from .async_task import run_async
@@ -56,21 +57,135 @@ def _page_header(title: str, sub: str) -> Tuple[QWidget, QHBoxLayout]:
     return w, lay
 
 
+class ContinueCard(QFrame):
+    """继续观看卡片：封面 + 剧名 + 集数 + 真实进度。"""
+
+    clicked = Signal(object)
+
+    def __init__(self, entry: HistoryEntry, catalog, parent=None) -> None:
+        super().__init__(parent)
+        self.entry = entry
+        self.setObjectName("ContinueCard")
+        self.setFixedSize(336, 118)
+        self.setCursor(Qt.PointingHandCursor)
+        if entry.episode_url:
+            self.setProperty("copyLink", entry.episode_url)
+        self.setToolTip(f"{entry.title}\n{entry.episode_text}\n{entry.progress_text}"
+                        + ("\n右键复制本集链接" if entry.episode_url else ""))
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 10, 12, 10)
+        lay.setSpacing(12)
+
+        cover = CoverLabel(66, 88, 8)
+        cover.set_text(entry.title)
+        loader = (lambda u, sid=entry.source_id: catalog.cover_bytes(sid, u))
+        cover.load(entry.cover, loader, referer=entry.detail_url)
+        lay.addWidget(cover, 0, Qt.AlignTop)
+
+        right = QVBoxLayout()
+        right.setSpacing(6)
+        title = QLabel()
+        title.setStyleSheet(f"color:{C['text']}; font-size:14px; font-weight:700; background:transparent;")
+        title.setText(title.fontMetrics().elidedText(entry.title or "未命名", Qt.ElideRight, 224))
+        title.setProperty("copyText", entry.title or "未命名")
+        right.addWidget(title)
+
+        ep = QLabel(entry.episode_text)
+        ep.setStyleSheet(f"color:{C['text_dim']}; font-size:12px; background:transparent;")
+        ep.setProperty("copyText", entry.episode_text)
+        fm = ep.fontMetrics()
+        ep.setText(fm.elidedText(entry.episode_text, Qt.ElideRight, 224))
+        right.addWidget(ep)
+
+        bar = QProgressBar()
+        bar.setRange(0, 100)
+        bar.setValue(max(0, min(100, round(entry.progress * 100))))
+        bar.setTextVisible(False)
+        bar.setFixedHeight(4)
+        bar.setStyleSheet(
+            "QProgressBar{background:#232b39;border:none;border-radius:2px;}"
+            "QProgressBar::chunk{background:#4d7cff;border-radius:2px;}")
+        right.addWidget(bar)
+
+        bottom = QHBoxLayout()
+        bottom.setSpacing(6)
+        pct = QLabel(entry.progress_text)
+        pct.setStyleSheet(f"color:{C['text_mute']}; font-size:11px; background:transparent;")
+        src = QLabel(entry.source_name or "在线")
+        src.setStyleSheet(f"color:{C['text_dim']}; font-size:11px; background:transparent;")
+        src.setProperty("copyText", entry.source_name or "在线")
+        bottom.addWidget(pct)
+        bottom.addStretch(1)
+        bottom.addWidget(src)
+        right.addLayout(bottom)
+        right.addStretch(1)
+        lay.addLayout(right, 1)
+
+        # 文案允许拖选复制；没有拖选的单击仍然算点整张卡。
+        self._text_labels = (title, ep, pct, src)
+        self._text_press = None
+        self._text_drag = False
+        self._suppress_card_click = False
+        for lbl in self._text_labels:
+            lbl.installEventFilter(self)
+
+    def eventFilter(self, obj, ev) -> bool:  # noqa: N802
+        if obj in getattr(self, "_text_labels", ()):
+            if ev.type() == QEvent.MouseButtonPress and ev.button() == Qt.LeftButton:
+                self._text_press = ev.position()
+                self._text_drag = False
+                self._suppress_card_click = False
+            elif ev.type() == QEvent.MouseMove and self._text_press is not None:
+                if (ev.position() - self._text_press).manhattanLength() > 4:
+                    self._text_drag = True
+                    self._suppress_card_click = True
+            elif ev.type() == QEvent.MouseButtonRelease and ev.button() == Qt.LeftButton:
+                dragged = self._text_drag
+                self._text_press = None
+                self._text_drag = False
+                if dragged:
+                    QTimer.singleShot(0, self._clear_suppress)
+                elif not obj.hasSelectedText():
+                    self.clicked.emit(self.entry)
+                    return True
+        return super().eventFilter(obj, ev)
+
+    def _clear_suppress(self) -> None:
+        self._suppress_card_click = False
+
+    def mousePressEvent(self, ev) -> None:  # noqa: N802
+        if ev.button() == Qt.LeftButton:
+            self._suppress_card_click = False
+        super().mousePressEvent(ev)
+
+    def mouseReleaseEvent(self, ev) -> None:  # noqa: N802
+        if self._suppress_card_click:
+            self._suppress_card_click = False
+            return
+        if ev.button() == Qt.LeftButton and self.rect().contains(ev.position().toPoint()):
+            self.clicked.emit(self.entry)
+        super().mouseReleaseEvent(ev)
+
+
 class DiscoverPage(QWidget):
     openItem = Signal(str, str)         # source_id, url
     playLink = Signal(str)              # 直链播放
+    resumeItem = Signal(str, str, int, int)  # source_id, detail_url, episode_index, position_ms
     toast = Signal(str)
 
     SORTS = [("最新", "updated"), ("最热", "hot"), ("全部", "all")]
 
-    def __init__(self, catalog, parent=None) -> None:
+    def __init__(self, catalog, history: Optional[HistoryStore] = None, parent=None) -> None:
         super().__init__(parent)
         self.catalog = catalog
+        self.history = history or HistoryStore()
         self.page = 1
         self.pages = 1
         self.sort = "updated"
         self.keyword = ""
         self._groups: List[QWidget] = []
+        self._continue_rows: List[QWidget] = []
         self._discover_cache: "OrderedDict[Tuple[str, int], object]" = OrderedDict()
         self._req_seq = 0
 
@@ -104,6 +219,16 @@ class DiscoverPage(QWidget):
         self.body_lay = QVBoxLayout(self.body)
         self.body_lay.setContentsMargins(0, 0, 6, 0)
         self.body_lay.setSpacing(18)
+
+        self.continue_box = QWidget()
+        cbox = QVBoxLayout(self.continue_box)
+        cbox.setContentsMargins(0, 0, 0, 0)
+        cbox.setSpacing(10)
+        self.continue_head = SectionHeader("继续观看", "从上次停下的地方接着看")
+        cbox.addWidget(self.continue_head)
+        self.continue_flow = FlowWidget(h_spacing=12, v_spacing=12)
+        cbox.addWidget(self.continue_flow)
+        self.body_lay.addWidget(self.continue_box)
         self.body_lay.addStretch(1)
         self.scroll.setWidget(self.body)
         self.stack.addWidget(self.scroll)
@@ -129,6 +254,26 @@ class DiscoverPage(QWidget):
         pager.addWidget(self.btn_next)
         pager.addStretch(1)
         root.addLayout(pager)
+        self.reload_history()
+
+    # ---------------------------------------------------------- 继续观看
+    def reload_history(self) -> None:
+        self.continue_flow.clear()
+        try:
+            entries = self.history.recent(8)
+        except Exception:
+            entries = []
+        for entry in entries:
+            card = ContinueCard(entry, self.catalog)
+            card.clicked.connect(
+                lambda e: self.resumeItem.emit(e.source_id, e.detail_url,
+                                                e.episode_index, e.position_ms))
+            self.continue_flow.add(card)
+        show = bool(entries) and not self.keyword
+        self.continue_box.setVisible(show)
+        self.continue_head.set_text(
+            "继续观看", f"{len(entries)} 部未看完" if entries else "从上次停下的地方接着看")
+
 
     # ---------------------------------------------------------- 数据加载
     def reload(self, page: Optional[int] = None, keyword: Optional[str] = None,
@@ -192,6 +337,7 @@ class DiscoverPage(QWidget):
         bar.setValue(bar.minimum())
 
     def _render(self, groups: List[Tuple[object, object, str]]) -> None:
+        self.reload_history()
         self._scroll_top()
         for w in self._groups:
             w.setParent(None)
@@ -299,13 +445,117 @@ class EpisodeButton(QPushButton):
         super().__init__(label, parent)
         self.setObjectName("EpBtn")
         self.setCheckable(True)
-        tip = ep.name + ("（需付费）" if ep.locked else "")
+        self._base_tip = ep.name + ("（需付费）" if ep.locked else "")
+        tip = self._base_tip
         if ep.url:
             tip += "\n右键复制本集链接"
         self.setToolTip(tip)
         self.ep = ep
+        self._history_note = ""
         self.setFixedSize(62, 32)
         self.setCursor(Qt.PointingHandCursor)
+
+    def mark_history(self, finished: bool, progress: float) -> None:
+        note = "已看完" if finished else (f"已看 {round(progress * 100)}%" if progress > 0 else "")
+        self._history_note = note
+        self.setProperty("watched", bool(finished))
+        self.setProperty("inprogress", bool(progress > 0 and not finished))
+        tip = self._base_tip
+        if note:
+            tip += f"\n{note}"
+        if self.ep.url:
+            tip += "\n右键复制本集链接"
+        self.setToolTip(tip)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+
+class SameSourceCard(QFrame):
+    """详情页同剧片源卡片：源名、季/集数、上次看到哪里。"""
+
+    clicked = Signal(object)
+
+    def __init__(self, detail: TitleDetail, history: HistoryStore,
+                 current: bool = False, parent=None) -> None:
+        super().__init__(parent)
+        self.detail = detail
+        self.setObjectName("SameSource")
+        self.setProperty("current", bool(current))
+        self.setFixedHeight(62)
+        self.setMinimumWidth(212)
+        self.setMaximumWidth(300)
+        url = detail.url or detail.page_url
+        if url:
+            self.setProperty("copyLink", url)
+        self.setCursor(Qt.ArrowCursor if current else Qt.PointingHandCursor)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(12, 8, 12, 8)
+        lay.setSpacing(10)
+        info = QVBoxLayout()
+        info.setSpacing(3)
+        name = QLabel(detail.source_name or detail.source_id or "片源")
+        name.setStyleSheet(f"color:{C['text']}; font-size:12px; font-weight:700; background:transparent;")
+        info.addWidget(name)
+
+        count = len(detail.all_episodes)
+        season_count = len(detail.seasons)
+        meta = f"{season_count} 季 · {count} 集" if season_count > 1 else f"{count} 集"
+        latest = history.latest_for_detail(detail)
+        if latest:
+            if latest.finished:
+                meta += f" · 已看完第 {latest.episode_no} 集"
+            else:
+                meta += f" · 看到第 {latest.episode_no} 集 {round(latest.progress * 100)}%"
+        sub = QLabel(meta)
+        sub.setStyleSheet(f"color:{C['text_mute']}; font-size:11px; background:transparent;")
+        sub.setToolTip(meta)
+        info.addWidget(sub)
+        lay.addLayout(info, 1)
+
+        tag = QLabel("当前" if current else "切换 →")
+        tag.setStyleSheet(
+            f"color:{C['accent_hi'] if current else C['text_dim']}; font-size:11px;"
+            "background:transparent;")
+        lay.addWidget(tag, 0, Qt.AlignTop)
+        self.setToolTip(f"{detail.title}\n{detail.source_name} · {meta}"
+                        + ("" if current else "\n点击切到该片源，保持当前季/集"))
+        self._labels = (name, sub, tag)
+        self._text_press = None
+        self._text_drag = False
+        self._suppress_click = False
+        for lbl in self._labels:
+            lbl.installEventFilter(self)
+
+    def eventFilter(self, obj, ev) -> bool:  # noqa: N802
+        if obj in getattr(self, "_labels", ()):
+            if ev.type() == QEvent.MouseButtonPress and ev.button() == Qt.LeftButton:
+                self._text_press = ev.position()
+                self._text_drag = False
+                self._suppress_click = False
+            elif ev.type() == QEvent.MouseMove and self._text_press is not None:
+                if (ev.position() - self._text_press).manhattanLength() > 4:
+                    self._text_drag = True
+                    self._suppress_click = True
+            elif ev.type() == QEvent.MouseButtonRelease and ev.button() == Qt.LeftButton:
+                dragged = self._text_drag
+                self._text_press = None
+                self._text_drag = False
+                if dragged:
+                    QTimer.singleShot(0, lambda: setattr(self, "_suppress_click", False))
+                elif not obj.hasSelectedText() and not self.property("current"):
+                    self.clicked.emit(self.detail)
+                    return True
+        return super().eventFilter(obj, ev)
+
+    def mouseReleaseEvent(self, ev) -> None:  # noqa: N802
+        if self._suppress_click:
+            self._suppress_click = False
+            return
+        if (not self.property("current") and ev.button() == Qt.LeftButton
+                and self.rect().contains(ev.position().toPoint())):
+            self.clicked.emit(self.detail)
+        super().mouseReleaseEvent(ev)
 
 
 class DetailPage(QWidget):
@@ -314,9 +564,10 @@ class DetailPage(QWidget):
     downloadEpisodes = Signal(str, object, str)  # source_id, list[Episode], 剧名
     toast = Signal(str)
 
-    def __init__(self, catalog, parent=None) -> None:
+    def __init__(self, catalog, history: Optional[HistoryStore] = None, parent=None) -> None:
         super().__init__(parent)
         self.catalog = catalog
+        self.history = history or HistoryStore()
         self.detail: Optional[TitleDetail] = None
         self.source_id = ""
         self.url = ""
@@ -325,6 +576,10 @@ class DetailPage(QWidget):
         self._season_idx = 0
         self._active_ep: Optional[Episode] = None
         self._load_gen = 0
+        self._history_map: Dict[Tuple[int, int], dict] = {}
+        self._same_cache: Dict[str, List[TitleDetail]] = {}
+        self._same_gen = 0
+        self._prefer: Optional[Tuple[int, int]] = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 14, 22, 12)
@@ -357,9 +612,11 @@ class DetailPage(QWidget):
         self.loading.hide()
 
     # ---------------------------------------------------------- 加载
-    def open(self, source_id: str, url: str) -> None:
+    def open(self, source_id: str, url: str,
+             prefer: Optional[Tuple[int, int]] = None) -> None:
         self.source_id = source_id
         self.url = url
+        self._prefer = prefer
         self.setProperty("copyLink", url)
         self.detail = None
         self._load_gen += 1
@@ -404,9 +661,31 @@ class DetailPage(QWidget):
                 self._drop_item(lay.takeAt(0))
             lay.deleteLater()
 
+    def show_detail(self, detail: TitleDetail, source_id: str, url: str = "") -> None:
+        """用已加载的详情直接渲染，避免从继续观看进入时再请求一次。"""
+        self._load_gen += 1
+        self._prefer = None
+        self.source_id = source_id
+        self.url = url or detail.url or detail.page_url
+        self.loading.hide()
+        self._render(detail)
+
+    @staticmethod
+    def _flat_index(detail: TitleDetail, season_no: int, episode_no: int) -> int:
+        """按 1-based 季/集序号找扁平索引，避免不同片源集号错位。"""
+        flat = 0
+        for si, season in enumerate(detail.seasons, 1):
+            for ei, _ep in enumerate(season.episodes, 1):
+                if si == season_no and ei == episode_no:
+                    return flat
+                flat += 1
+        return -1
+
     def _render(self, detail: TitleDetail) -> None:
         self._clear_body()  # 渲染前再清一次，避免任何迟到的旧布局残留
         self.detail = detail
+        self._history_map = self.history.for_detail(detail)
+        latest = self.history.latest_for_detail(detail)
         self.setProperty("copyLink", detail.url or self.url)
         self.crumb.setText(f"{detail.source_name} / {detail.title}")
 
@@ -439,6 +718,16 @@ class DetailPage(QWidget):
             meta.setStyleSheet(f"color:{C['text_dim']}; font-size:12px;")
             right.addWidget(meta)
 
+        resume_index = -1
+        if latest and not latest.finished:
+            resume_index = self._flat_index(detail, latest.season_no, latest.episode_no)
+            if resume_index < 0:
+                resume_index = max(0, min(latest.episode_index, len(detail.all_episodes) - 1))
+            if resume_index >= 0:
+                note = QLabel(f"上次看到 {latest.episode_text} · {latest.progress_text}")
+                note.setStyleSheet(f"color:{C['accent_hi']}; font-size:12px;")
+                right.addWidget(note)
+
         if detail.tags:
             tag_row = QHBoxLayout()
             tag_row.setSpacing(6)
@@ -458,7 +747,15 @@ class DetailPage(QWidget):
 
         acts = QHBoxLayout()
         acts.setSpacing(10)
-        self.btn_play = primary("▶  播放")
+        has_resume = resume_index >= 0
+        if has_resume:
+            self.btn_resume = primary("▶  继续观看")
+            self.btn_resume.setFixedHeight(36)
+            self.btn_resume.setToolTip(f"{latest.episode_text} · {latest.progress_text}")
+            self.btn_resume.clicked.connect(
+                lambda: self.playSeries.emit(detail, self.source_id, resume_index))
+            acts.addWidget(self.btn_resume)
+        self.btn_play = ghost("播放选中") if has_resume else primary("▶  播放")
         self.btn_play.setFixedHeight(36)
         self.btn_play.clicked.connect(self._play_selected_or_first)
         self.btn_sel_all = ghost("全选")
@@ -481,6 +778,7 @@ class DetailPage(QWidget):
         wrap = QWidget()
         wrap.setLayout(info)
         self.body_lay.addWidget(wrap)
+        self._render_same_sources(detail)
 
         # 选集
         eps_head = SectionHeader("选集", f"共 {len(detail.all_episodes)} 集 · 单击播放，Ctrl + 单击多选")
@@ -510,7 +808,136 @@ class DetailPage(QWidget):
         self.ep_area = QVBoxLayout()
         self.body_lay.addLayout(self.ep_area)
         self.body_lay.addStretch(1)
+        prefer = self._prefer
+        self._prefer = None
         self._show_season(0)
+        if prefer:
+            self._apply_prefer(*prefer)
+        QTimer.singleShot(0, lambda: self.scroll.verticalScrollBar().setValue(0))
+
+    def _apply_prefer(self, season_no: int, episode_no: int) -> None:
+        """切源后保持相同季/集，只选中不自动播放。"""
+        if not self.detail or not self.detail.seasons:
+            return
+        si = max(0, min(int(season_no) - 1, len(self.detail.seasons) - 1))
+        self._show_season(si)
+        for i, b in enumerate(self.season_buttons):
+            b.setChecked(i == si)
+        season = self.detail.seasons[si]
+        if not season.episodes:
+            return
+        ei = max(0, min(int(episode_no) - 1, len(season.episodes) - 1))
+        self._active_ep = season.episodes[ei]
+        for i, b in enumerate(self.ep_buttons):
+            b.setChecked(i == ei)
+        if hasattr(self, "btn_copy_link"):
+            self.btn_copy_link.setToolTip("复制当前集链接")
+        self._update_sel()
+        self.toast.emit(f"已切到「{self.detail.source_name}」第 {ei + 1} 集")
+
+    def _switch_context(self) -> Tuple[int, int]:
+        """当前上下文（选中集 > 最近未看完 > 当前季第1集）。"""
+        if self.detail and self._active_ep is not None:
+            flat = 0
+            for si, season in enumerate(self.detail.seasons, 1):
+                for ei, ep in enumerate(season.episodes, 1):
+                    if ep is self._active_ep:
+                        return si, ei
+                    flat += 1
+        if self.detail:
+            latest = self.history.latest_for_detail(self.detail)
+            if latest and not latest.finished:
+                return latest.season_no, latest.episode_no
+        return self._season_idx + 1, 1
+
+    def _switch_source(self, detail: TitleDetail) -> None:
+        season_no, episode_no = self._switch_context()
+        self.open(detail.source_id, detail.url or detail.page_url,
+                  prefer=(season_no, episode_no))
+
+    def _render_same_sources(self, detail: TitleDetail) -> None:
+        self.same_box = QWidget()
+        box = QVBoxLayout(self.same_box)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(8)
+        self.same_head = SectionHeader("同剧片源", "正在查找其他片源…")
+        box.addWidget(self.same_head)
+        self.same_flow = FlowWidget(h_spacing=10, v_spacing=10)
+        box.addWidget(self.same_flow)
+        self.same_box.hide()
+        self.body_lay.addWidget(self.same_box)
+
+        key = normalize_title(detail.title)
+        cached = self._same_cache.get(key)
+        if cached is not None:
+            self._paint_same_sources(detail, cached)
+            return
+        self._same_gen += 1
+        gen = self._same_gen
+        title = detail.title
+
+        def work():
+            rows: List[TitleDetail] = []
+            groups = self.catalog.search_all(title, 1)
+            for src, page, _err in groups:
+                match = None
+                for sec in getattr(page, "sections", []) or []:
+                    for item in getattr(sec, "items", []) or []:
+                        if normalize_title(getattr(item, "title", "")) == key:
+                            match = item
+                            break
+                    if match:
+                        break
+                if not match:
+                    continue
+                try:
+                    other = self.catalog.detail(src.id, match.url)
+                except Exception:  # noqa: BLE001
+                    continue
+                if normalize_title(other.title) != key or not other.all_episodes:
+                    continue
+                if not other.source_id:
+                    other.source_id = src.id
+                if not other.source_name:
+                    other.source_name = src.name
+                rows.append(other)
+            rows.sort(key=lambda d: len(d.all_episodes), reverse=True)
+            return rows[:8]
+
+        def ok(rows: object) -> None:
+            if gen != self._same_gen or not self.detail:
+                return
+            if normalize_title(self.detail.title) != key:
+                return
+            self._same_cache[key] = list(rows)  # type: ignore[arg-type]
+            self._paint_same_sources(self.detail, list(rows))  # type: ignore[arg-type]
+
+        def bad(_msg: str) -> None:
+            if gen == self._same_gen:
+                self.same_box.hide()
+
+        run_async(work, ok, bad)
+
+    def _paint_same_sources(self, detail: TitleDetail, rows: List[TitleDetail]) -> None:
+        if not hasattr(self, "same_flow"):
+            return
+        self.same_flow.clear()
+        others = [d for d in rows if d.source_id != self.source_id]
+        if not others:
+            self.same_box.hide()
+            return
+        self.same_box.show()
+        self.same_head.set_text("同剧片源", f"{len(others) + 1} 个片源 · 点击切换")
+        current = SameSourceCard(detail, self.history, current=True)
+        self.same_flow.add(current)
+        for other in others:
+            card = SameSourceCard(other, self.history)
+            card.clicked.connect(self._switch_source)
+            self.same_flow.add(card)
+
+    def invalidate_same_cache(self) -> None:
+        self._same_cache.clear()
+        self._same_gen += 1
 
     def _copy_link(self) -> None:
         url = ""
@@ -532,6 +959,19 @@ class DetailPage(QWidget):
         QGuiApplication.clipboard().setText(url)
         self.toast.emit(f"{kind}已复制")
 
+    def refresh(self) -> None:
+        """从播放页返回时重读进度标记，保留当前季和滚动位置。"""
+        if not self.detail:
+            return
+        season_idx = self._season_idx
+        pos = self.scroll.verticalScrollBar().value()
+        self._render(self.detail)
+        if season_idx > 0 and season_idx < len(self.detail.seasons):
+            self._show_season(season_idx)
+            for i, b in enumerate(self.season_buttons):
+                b.setChecked(i == season_idx)
+        QTimer.singleShot(0, lambda: self.scroll.verticalScrollBar().setValue(pos))
+
     def _show_season(self, idx: int) -> None:
         if not self.detail:
             return
@@ -550,11 +990,16 @@ class DetailPage(QWidget):
         seasons = self.detail.seasons
         season = seasons[max(0, min(idx, len(seasons) - 1))] if seasons else None
         flow = FlowWidget(h_spacing=8, v_spacing=8)
-        for ep in (season.episodes if season else []):
+        for pos, ep in enumerate((season.episodes if season else []), 1):
             b = EpisodeButton(ep)
             b.setProperty("copyLink", ep.url)
             b.clicked.connect(lambda checked=False, btn=b: self._on_ep_clicked(btn))
             b.setChecked(len(self.ep_buttons) == 0 and idx == 0)
+            status = self._history_map.get((idx + 1, pos))
+            if status:
+                dur = int(status.get("duration_ms") or 0)
+                ratio = (int(status.get("position_ms") or 0) / dur) if dur > 0 else 0.0
+                b.mark_history(bool(status.get("finished")), max(0.0, min(1.0, ratio)))
             flow.add(b)
             self.ep_buttons.append(b)
 

@@ -47,6 +47,11 @@ QLabel#Mute {{ color: {C['text_mute']}; font-size: 11px; }}
 QFrame#Card {{ background: {C['panel']}; border: 1px solid {C['line']}; border-radius: 10px; }}
 QFrame#Card:hover {{ background: {C['panel_hi']}; border-color: {C['accent']}; }}
 QFrame#Panel {{ background: {C['panel']}; border: 1px solid {C['line']}; border-radius: 12px; }}
+QFrame#ContinueCard {{ background: {C['panel']}; border: 1px solid {C['line']}; border-radius: 10px; }}
+QFrame#ContinueCard:hover {{ background: {C['panel_hi']}; border-color: {C['accent']}; }}
+QFrame#SameSource {{ background: {C['panel']}; border: 1px solid {C['line']}; border-radius: 9px; }}
+QFrame#SameSource:hover {{ background: {C['panel_hi']}; border-color: {C['accent']}; }}
+QFrame#SameSource[current="true"] {{ background: {C['accent_soft']}; border-color: {C['accent']}; }}
 
 QPushButton {{
     background: {C['panel_hi']}; color: {C['text']}; border: 1px solid {C['line']};
@@ -63,6 +68,8 @@ QPushButton#Chip {{ background: transparent; border: 1px solid {C['line']}; bord
 QPushButton#Chip:checked {{ background: {C['accent_soft']}; border-color: {C['accent']}; color: #fff; }}
 QPushButton#EpBtn {{ background: {C['panel_hi']}; border: 1px solid {C['line']}; border-radius: 6px;
                      padding: 6px 8px; min-width: 52px; }}
+QPushButton#EpBtn[watched="true"] {{ background: #151b24; border-color: #222b38; color: #748094; }}
+QPushButton#EpBtn[inprogress="true"] {{ border-color: #3b5a92; color: #c7d6f5; }}
 QPushButton#EpBtn:checked {{ background: {C['accent']}; border-color: {C['accent']}; color: #fff; }}
 QPushButton#PlayerBtn {{ background: transparent; border: none; border-radius: 6px;
                          padding: 4px 8px; color: {C['text']}; font-size: 15px; }}
