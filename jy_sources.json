@@ -1,0 +1,29 @@
+[
+  {
+    "id": "youzi",
+    "name": "柚子短剧",
+    "base": "https://youzidj.com",
+    "kind": "youzi",
+    "search_url": "https://youzidj.com/api/catalogue/search?q={q}",
+    "enabled": true,
+    "note": "站内接口：目录搜索 + 季集解析"
+  },
+  {
+    "id": "yeguo",
+    "name": "野果短剧",
+    "base": "https://yeguodj.com",
+    "kind": "generic",
+    "search_url": "https://yeguodj.com/search/?q={q}",
+    "enabled": true,
+    "note": "页面探测：搜索页抓条目，详情页嗅探 m3u8/mp4"
+  },
+  {
+    "id": "direct",
+    "name": "本机直链",
+    "base": "",
+    "kind": "direct",
+    "search_url": "",
+    "enabled": false,
+    "note": "粘贴 mp4/m3u8 地址即用"
+  }
+]

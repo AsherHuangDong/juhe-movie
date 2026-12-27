@@ -1,0 +1,21 @@
+# Local runtime data and credentials
+juhe/data/
+juhe_cache/
+downloads/
+juhe_jobs.json
+juhe_settings.json
+jy_state.json
+*.log
+
+# Local probes, downloaded JS, test videos
+_probe/
+_legacy/
+__pycache__/
+*.py[cod]
+
+# Build/test artifacts
+.pytest_cache/
+.venv/
+venv/
+dist/
+build/

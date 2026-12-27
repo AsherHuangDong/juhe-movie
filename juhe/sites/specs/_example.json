@@ -1,0 +1,53 @@
+{
+  "_说明": "复制本文件为 <站点id>.json 即可新增一个 JSON API 片源；文件名以 _ 开头的不会被加载。",
+  "_字段说明": {
+    "id": "片源唯一 id，同时是片源配置里的 id",
+    "kind": "适配器类型标识；一般与 id 相同即可，domain 匹配也会用到",
+    "base": "站点根地址，所有相对 url 都基于它",
+    "domains": "域名后缀列表，用于按片源地址自动选中本 spec",
+    "headers": "所有请求附带的请求头，可写 {base}",
+    "crypto": "接口响应整体加密时填写：algo=aes-cbc|aes-ecb，key/iv 为 hex，encoding=base64，unwrap=解密后取哪个字段",
+    "discover": "目录：url 支持 {page}/{sort}；sections[].items 是点路径；pages 是总页数路径",
+    "search": "搜索：url 支持 {q}/{page}；items/pages 同上",
+    "detail": "详情：url 支持 {id}/{url}；id_pattern 用正则从详情页地址里抠 id；map 把站点字段映射成 index/name/url/locked",
+    "resolve": "播放：url 支持 {id}/{url}；playlist 是 m3u8/mp4 的点路径；kind 可留空按后缀判断；lines 是线路数组路径",
+    "cover_crypto": "封面图也被同一套 crypto 加密时设为 true"
+  },
+  "id": "demo",
+  "name": "示例站",
+  "base": "https://demo.example.com",
+  "kind": "demo",
+  "domains": ["demo.example.com"],
+  "headers": {
+    "Referer": "{base}/"
+  },
+  "discover": {
+    "url": "/api/list?sort={sort}&page={page}",
+    "sections": [
+      {"name": "推荐", "items": "data.list", "note": "站内目录"}
+    ],
+    "pages": "data.pages"
+  },
+  "search": {
+    "url": "/api/search?q={q}&page={page}",
+    "items": "data.list",
+    "pages": "data.pages"
+  },
+  "detail": {
+    "url": "/api/detail?id={id}",
+    "id_pattern": "(\\d+)",
+    "title": "data.title",
+    "cover": "data.cover",
+    "desc": "data.desc",
+    "tags": "data.tags",
+    "episodes": "data.episodes",
+    "map": {"index": "n", "name": "name", "url": "url", "locked": "paid"}
+  },
+  "resolve": {
+    "url": "/api/play?id={id}",
+    "playlist": "data.url",
+    "kind": "data.kind",
+    "lines": "data.lines"
+  },
+  "cover_crypto": false
+}

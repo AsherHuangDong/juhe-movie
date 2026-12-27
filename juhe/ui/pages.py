@@ -1,0 +1,1174 @@
+"""各功能页面：发现 / 详情 / 下载 / 片库 / 片源 / 设置。"""
+
+from __future__ import annotations
+
+import os
+from collections import OrderedDict
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
+
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication
+from PySide6.QtCore import QUrl
+from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDialog,
+                               QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView,
+                               QInputDialog, QLabel, QLineEdit, QMessageBox, QProgressBar,
+                               QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget,
+                               QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+
+from .. import library as lib
+from ..config import Settings
+from ..domain import CatalogItem, Episode, TitleDetail
+from ..net import human_size
+from . import images
+from .async_task import run_async
+from .layout import FlowWidget
+from .theme import C
+from .widgets import (CoverLabel, PosterCard, SearchEdit, SectionHeader, chip, ghost,
+                      link_action, primary)
+
+MAX_CARDS = 24
+
+
+def _card_item(raw: dict, source_id: str, source_name: str, kind: str = "") -> CatalogItem:
+    return CatalogItem(
+        title=str(raw.get("title") or ""), url=str(raw.get("url") or ""),
+        cover=str(raw.get("cover") or ""), sub=str(raw.get("sub") or ""),
+        source_id=source_id, source_name=source_name, kind=kind,
+    )
+
+
+def _page_header(title: str, sub: str) -> Tuple[QWidget, QHBoxLayout]:
+    w = QWidget()
+    lay = QHBoxLayout(w)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setSpacing(10)
+    left = QVBoxLayout()
+    left.setSpacing(2)
+    t = QLabel(title)
+    t.setObjectName("PageTitle")
+    s = QLabel(sub)
+    s.setObjectName("PageSub")
+    left.addWidget(t)
+    left.addWidget(s)
+    lay.addLayout(left)
+    lay.addStretch(1)
+    return w, lay
+
+
+class DiscoverPage(QWidget):
+    openItem = Signal(str, str)         # source_id, url
+    playLink = Signal(str)              # 直链播放
+    toast = Signal(str)
+
+    SORTS = [("最新", "updated"), ("最热", "hot"), ("全部", "all")]
+
+    def __init__(self, catalog, parent=None) -> None:
+        super().__init__(parent)
+        self.catalog = catalog
+        self.page = 1
+        self.pages = 1
+        self.sort = "updated"
+        self.keyword = ""
+        self._groups: List[QWidget] = []
+        self._discover_cache: "OrderedDict[Tuple[str, int], object]" = OrderedDict()
+        self._req_seq = 0
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(22, 18, 22, 12)
+        root.setSpacing(12)
+
+        head, hlay = _page_header("发现", "多个片源，各一份片单")
+        self.search = SearchEdit()
+        self.search.setFixedWidth(360)
+        self.search.searchChanged.connect(self._on_search_changed)
+        self.btn_link = ghost("直链播放")
+        self.btn_link.clicked.connect(self._ask_link)
+        self.sort_group = QButtonGroup(self)
+        self.sort_group.setExclusive(True)
+        for i, (label, key) in enumerate(self.SORTS):
+            b = chip(label)
+            b.setProperty("sortKey", key)
+            b.setChecked(i == 0)
+            self.sort_group.addButton(b)
+            hlay.addWidget(b)
+        hlay.addWidget(self.search)
+        hlay.addWidget(self.btn_link)
+        self.sort_group.buttonClicked.connect(self._on_sort)
+        root.addWidget(head)
+
+        self.stack = QStackedWidget()
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.body = QWidget()
+        self.body_lay = QVBoxLayout(self.body)
+        self.body_lay.setContentsMargins(0, 0, 6, 0)
+        self.body_lay.setSpacing(18)
+        self.body_lay.addStretch(1)
+        self.scroll.setWidget(self.body)
+        self.stack.addWidget(self.scroll)
+
+        self.placeholder = QLabel("正在加载片单…")
+        self.placeholder.setAlignment(Qt.AlignCenter)
+        self.placeholder.setStyleSheet(f"color:{C['text_mute']}; font-size:13px;")
+        self.stack.addWidget(self.placeholder)
+        root.addWidget(self.stack, 1)
+
+        pager = QHBoxLayout()
+        pager.setSpacing(8)
+        self.btn_prev = ghost("上一页")
+        self.btn_next = ghost("下一页")
+        self.btn_prev.clicked.connect(lambda: self._flip(-1))
+        self.btn_next.clicked.connect(lambda: self._flip(1))
+        self.page_label = QLabel("第 1 / 1 页")
+        self.page_label.setObjectName("Mute")
+        self.page_label.setAlignment(Qt.AlignCenter)
+        pager.addStretch(1)
+        pager.addWidget(self.btn_prev)
+        pager.addWidget(self.page_label)
+        pager.addWidget(self.btn_next)
+        pager.addStretch(1)
+        root.addLayout(pager)
+
+    # ---------------------------------------------------------- 数据加载
+    def reload(self, page: Optional[int] = None, keyword: Optional[str] = None,
+               force: bool = False) -> None:
+        if page is not None:
+            self.page = page
+        if keyword is not None:
+            self.keyword = keyword
+        self._req_seq += 1
+        req = self._req_seq
+        self._scroll_top()
+
+        # 清空搜索时优先恢复缓存里的发现页，没有输入就不再发请求
+        if not self.keyword and not force:
+            key = (self.sort, self.page)
+            cached = self._discover_cache.get(key)
+            if cached is not None:
+                self._discover_cache.move_to_end(key)
+                self._render(cached)  # type: ignore[arg-type]
+                return
+
+        self.stack.setCurrentWidget(self.placeholder)
+        self.placeholder.setText("正在加载…")
+        self.btn_prev.setEnabled(False)
+        self.btn_next.setEnabled(False)
+
+        kw, sort, pg = self.keyword, self.sort, self.page
+
+        def work():
+            if kw:
+                return self.catalog.search_all(kw, pg)
+            return self.catalog.discover_all(sort, pg)
+
+        def ok(groups: object) -> None:
+            if req != self._req_seq:
+                return
+            if not kw:
+                self._remember_discover((sort, pg), groups)
+            self._render(groups)  # type: ignore[arg-type]
+
+        def bad(msg: str) -> None:
+            if req != self._req_seq:
+                return
+            self.placeholder.setText(f"加载失败：{msg}")
+            self.stack.setCurrentWidget(self.placeholder)
+
+        run_async(work, ok, bad)
+
+    def _remember_discover(self, key: Tuple[str, int], groups: object) -> None:
+        self._discover_cache[key] = groups
+        self._discover_cache.move_to_end(key)
+        while len(self._discover_cache) > 8:
+            self._discover_cache.popitem(last=False)
+
+    def invalidate_cache(self) -> None:
+        """片源启用状态变化后丢掉旧缓存。"""
+        self._discover_cache.clear()
+
+    def _scroll_top(self) -> None:
+        bar = self.scroll.verticalScrollBar()
+        bar.setValue(bar.minimum())
+
+    def _render(self, groups: List[Tuple[object, object, str]]) -> None:
+        self._scroll_top()
+        for w in self._groups:
+            w.setParent(None)
+            w.deleteLater()
+        self._groups.clear()
+
+        pages = 1
+        total = 0
+        errors = 0
+        for src, page, err in groups:
+            pages = max(pages, int(getattr(page, "pages", 1) or 1))
+            total += int(getattr(page, "total", 0) or 0)
+            if err:
+                errors += 1
+            frame = QFrame()
+            frame.setObjectName("Panel")
+            flay = QVBoxLayout(frame)
+            flay.setContentsMargins(14, 12, 14, 14)
+            flay.setSpacing(12)
+
+            sections = list(getattr(page, "sections", []) or [])
+            # 一个片源只展示一份片单：不再按站点内部分区拆成多段标题，
+            # 合并后按 URL 去重，保持和柚子源一样的一列视频流。
+            merged: List[CatalogItem] = []
+            seen: set[tuple[str, str]] = set()
+            for sec in sections:
+                for raw in list(getattr(sec, "items", []) or []):
+                    key = (str(getattr(raw, "source_id", "") or ""),
+                           str(getattr(raw, "url", "") or ""))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    merged.append(raw)
+            head = SectionHeader(f"{src.name}", "")
+            flay.addWidget(head)
+            if err:
+                err_label = QLabel(f"片源不可用：{err}")
+                err_label.setStyleSheet(f"color:{C['warn']}; font-size:12px;")
+                flay.addWidget(err_label)
+            if not merged and not err:
+                empty = QLabel("没有拿到内容，稍后重试或换排序")
+                empty.setStyleSheet(f"color:{C['text_mute']}; font-size:12px;")
+                flay.addWidget(empty)
+
+            if merged:
+                flow = FlowWidget(h_spacing=12, v_spacing=14)
+                for raw in merged[:MAX_CARDS]:
+                    loader = (lambda u, sid=raw.source_id: self.catalog.cover_bytes(sid, u))
+                    card = PosterCard(raw, cover_bytes=loader)
+                    card.clicked.connect(lambda it: self.openItem.emit(it.source_id, it.url))
+                    flow.add(card)
+                flay.addWidget(flow)
+
+            self._groups.append(frame)
+            self.body_lay.insertWidget(self.body_lay.count() - 1, frame)
+
+        self.pages = pages
+        self.page_label.setText(f"第 {self.page} / {self.pages} 页 · {total} 部")
+        self.btn_prev.setEnabled(self.page > 1)
+        self.btn_next.setEnabled(self.page < self.pages)
+
+        if total <= 0 and self.keyword and errors == 0:
+            self.pages = 1
+            self.page_label.setText("第 1 / 1 页 · 0 部")
+            self.btn_prev.setEnabled(False)
+            self.btn_next.setEnabled(False)
+            self.placeholder.setText(f"搜索“{self.keyword}”没有结果")
+            self.stack.setCurrentWidget(self.placeholder)
+            self._scroll_top()
+            return
+
+        self.stack.setCurrentWidget(self.scroll)
+        self._scroll_top()
+        QTimer.singleShot(0, self._scroll_top)
+
+    # ---------------------------------------------------------- 交互
+    def _flip(self, delta: int) -> None:
+        target = self.page + delta
+        if 1 <= target <= self.pages:
+            self.reload(target)
+
+    def _on_sort(self, btn: QPushButton) -> None:
+        self.sort = str(btn.property("sortKey") or "updated")
+        self.page = 1
+        self.reload(1)
+
+    def _on_search_changed(self, text: str) -> None:
+        text = text.strip()
+        if text == self.keyword:
+            # 输入清空后仍为空：不重新取数据
+            return
+        self.page = 1
+        self.keyword = text
+        self.reload(1, text)
+
+    def _ask_link(self) -> None:
+        text, ok = QInputDialog.getText(self, "直链播放", "粘贴 m3u8 / mp4 地址：")
+        if ok and text.strip():
+            self.playLink.emit(text.strip())
+
+
+class EpisodeButton(QPushButton):
+    def __init__(self, ep: Episode, parent=None) -> None:
+        label = f"{ep.index:02d}"
+        super().__init__(label, parent)
+        self.setObjectName("EpBtn")
+        self.setCheckable(True)
+        tip = ep.name + ("（需付费）" if ep.locked else "")
+        if ep.url:
+            tip += "\n右键复制本集链接"
+        self.setToolTip(tip)
+        self.ep = ep
+        self.setFixedSize(62, 32)
+        self.setCursor(Qt.PointingHandCursor)
+
+
+class DetailPage(QWidget):
+    backRequested = Signal()
+    playSeries = Signal(object, str, int)      # TitleDetail, source_id, index
+    downloadEpisodes = Signal(str, object, str)  # source_id, list[Episode], 剧名
+    toast = Signal(str)
+
+    def __init__(self, catalog, parent=None) -> None:
+        super().__init__(parent)
+        self.catalog = catalog
+        self.detail: Optional[TitleDetail] = None
+        self.source_id = ""
+        self.url = ""
+        self.ep_buttons: List[EpisodeButton] = []
+        self.season_buttons: List[QPushButton] = []
+        self._season_idx = 0
+        self._active_ep: Optional[Episode] = None
+        self._load_gen = 0
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(22, 14, 22, 12)
+        root.setSpacing(12)
+
+        top = QHBoxLayout()
+        self.btn_back = ghost("← 返回")
+        self.btn_back.setFixedHeight(30)
+        self.btn_back.clicked.connect(self.backRequested.emit)
+        self.crumb = QLabel("")
+        self.crumb.setObjectName("Mute")
+        top.addWidget(self.btn_back)
+        top.addWidget(self.crumb)
+        top.addStretch(1)
+        root.addLayout(top)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.body = QWidget()
+        self.body_lay = QVBoxLayout(self.body)
+        self.body_lay.setContentsMargins(0, 0, 8, 0)
+        self.body_lay.setSpacing(16)
+        self.scroll.setWidget(self.body)
+        root.addWidget(self.scroll, 1)
+
+        self.loading = QLabel("正在加载详情…")
+        self.loading.setAlignment(Qt.AlignCenter)
+        self.loading.setStyleSheet(f"color:{C['text_mute']};")
+        root.addWidget(self.loading)
+        self.loading.hide()
+
+    # ---------------------------------------------------------- 加载
+    def open(self, source_id: str, url: str) -> None:
+        self.source_id = source_id
+        self.url = url
+        self.setProperty("copyLink", url)
+        self.detail = None
+        self._load_gen += 1
+        gen = self._load_gen
+        self._clear_body()
+        self.loading.setText("正在加载详情…")
+        self.loading.show()
+
+        def work():
+            return self.catalog.detail(source_id, url)
+
+        def ok(detail: object) -> None:
+            if gen != self._load_gen:
+                return  # 旧详情的异步结果晚到，不能覆盖当前页
+            self.loading.hide()
+            if hasattr(detail, "seasons"):
+                self._render(detail)  # type: ignore[arg-type]
+
+        def bad(msg: str) -> None:
+            if gen != self._load_gen:
+                return
+            self.loading.setText(f"加载失败：{msg}")
+            self.loading.show()
+
+        run_async(work, ok, bad)
+
+    def _clear_body(self) -> None:
+        self.ep_buttons = []
+        self.season_buttons = []
+        while self.body_lay.count():
+            self._drop_item(self.body_lay.takeAt(0))
+
+    def _drop_item(self, item) -> None:
+        """递归删除布局项：选集区本身是嵌套 QVBoxLayout，不能只删外层 widget。"""
+        w = item.widget()
+        if w:
+            w.setParent(None)
+            w.deleteLater()
+        lay = item.layout()
+        if lay:
+            while lay.count():
+                self._drop_item(lay.takeAt(0))
+            lay.deleteLater()
+
+    def _render(self, detail: TitleDetail) -> None:
+        self._clear_body()  # 渲染前再清一次，避免任何迟到的旧布局残留
+        self.detail = detail
+        self.setProperty("copyLink", detail.url or self.url)
+        self.crumb.setText(f"{detail.source_name} / {detail.title}")
+
+        info = QHBoxLayout()
+        info.setSpacing(18)
+
+        poster = CoverLabel(210, 286, 10)
+        poster.set_text(detail.title)
+        poster.load(detail.cover, lambda u: self.catalog.cover_bytes(self.source_id, u))
+        info.addWidget(poster, 0, Qt.AlignTop)
+
+        right = QVBoxLayout()
+        right.setSpacing(8)
+        title = QLabel(detail.title)
+        title.setStyleSheet("font-size:22px; font-weight:700;")
+        title.setWordWrap(True)
+        title.setProperty("copyLink", detail.url or self.url)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(8)
+        title_row.addWidget(title, 1)
+        self.btn_copy_link = link_action()
+        self.btn_copy_link.setFixedHeight(30)
+        self.btn_copy_link.setToolTip("复制当前详情页链接")
+        self.btn_copy_link.clicked.connect(self._copy_link)
+        title_row.addWidget(self.btn_copy_link, 0, Qt.AlignTop)
+        right.addLayout(title_row)
+
+        if detail.meta:
+            meta = QLabel(detail.meta)
+            meta.setStyleSheet(f"color:{C['text_dim']}; font-size:12px;")
+            right.addWidget(meta)
+
+        if detail.tags:
+            tag_row = QHBoxLayout()
+            tag_row.setSpacing(6)
+            for t in detail.tags[:10]:
+                tag = QLabel(f"#{t}")
+                tag.setStyleSheet(f"color:{C['accent_hi']}; font-size:11px;")
+                tag_row.addWidget(tag)
+            tag_row.addStretch(1)
+            right.addLayout(tag_row)
+
+        desc = QLabel(detail.desc or "暂无简介")
+        desc.setWordWrap(True)
+        desc.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        desc.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+        desc.setStyleSheet(f"color:{C['text_dim']}; font-size:12px; line-height:160%;")
+        right.addWidget(desc)
+
+        acts = QHBoxLayout()
+        acts.setSpacing(10)
+        self.btn_play = primary("▶  播放")
+        self.btn_play.setFixedHeight(36)
+        self.btn_play.clicked.connect(self._play_selected_or_first)
+        self.btn_sel_all = ghost("全选")
+        self.btn_sel_none = ghost("清空")
+        self.btn_sel_all.clicked.connect(lambda: self._toggle_all(True))
+        self.btn_sel_none.clicked.connect(lambda: self._toggle_all(False))
+        self.btn_dl = ghost("下载选中")
+        self.btn_dl.clicked.connect(self._download_selected)
+        self.sel_label = QLabel("已选 0 集")
+        self.sel_label.setObjectName("Mute")
+        acts.addWidget(self.btn_play)
+        acts.addWidget(self.btn_sel_all)
+        acts.addWidget(self.btn_sel_none)
+        acts.addWidget(self.btn_dl)
+        acts.addWidget(self.sel_label)
+        acts.addStretch(1)
+        right.addLayout(acts)
+        right.addStretch(1)
+        info.addLayout(right, 1)
+        wrap = QWidget()
+        wrap.setLayout(info)
+        self.body_lay.addWidget(wrap)
+
+        # 选集
+        eps_head = SectionHeader("选集", f"共 {len(detail.all_episodes)} 集 · 单击播放，Ctrl + 单击多选")
+        self.body_lay.addWidget(eps_head)
+
+        if len(detail.seasons) > 1:
+            srow = QHBoxLayout()
+            srow.setSpacing(8)
+            group = QButtonGroup(self)
+            group.setExclusive(True)
+            for i, season in enumerate(detail.seasons):
+                b = chip(season.name or f"第 {i + 1} 季", size=12)
+                if i == 0:
+                    b.setChecked(True)
+                if season.url:
+                    b.setProperty("copyLink", season.url)
+                    b.setToolTip(f"{season.name}\n右键复制本季链接")
+                b.clicked.connect(lambda _=False, idx=i: self._show_season(idx))
+                group.addButton(b)
+                srow.addWidget(b)
+                self.season_buttons.append(b)
+            srow.addStretch(1)
+            holder = QWidget()
+            holder.setLayout(srow)
+            self.body_lay.addWidget(holder)
+
+        self.ep_area = QVBoxLayout()
+        self.body_lay.addLayout(self.ep_area)
+        self.body_lay.addStretch(1)
+        self._show_season(0)
+
+    def _copy_link(self) -> None:
+        url = ""
+        kind = "链接"
+        if self._active_ep is not None:
+            url = self._active_ep.url
+            kind = "本集链接"
+        elif self.detail:
+            seasons = self.detail.seasons
+            if 0 <= self._season_idx < len(seasons):
+                season = seasons[self._season_idx]
+                url = season.url or ""
+                kind = "本季链接" if len(seasons) > 1 else "链接"
+            url = url or self.detail.url or self.detail.page_url or self.url
+        url = url or self.url
+        if not url:
+            self.toast.emit("当前页面没有可复制的链接")
+            return
+        QGuiApplication.clipboard().setText(url)
+        self.toast.emit(f"{kind}已复制")
+
+    def _show_season(self, idx: int) -> None:
+        if not self.detail:
+            return
+        self._season_idx = idx
+        self._active_ep = None
+        if hasattr(self, "btn_copy_link"):
+            self.btn_copy_link.setToolTip(
+                "复制当前季链接" if len(self.detail.seasons) > 1 else "复制详情页链接")
+        while self.ep_area.count():
+            item = self.ep_area.takeAt(0)
+            w = item.widget()
+            if w:
+                w.setParent(None)
+                w.deleteLater()
+        self.ep_buttons = []
+        seasons = self.detail.seasons
+        season = seasons[max(0, min(idx, len(seasons) - 1))] if seasons else None
+        flow = FlowWidget(h_spacing=8, v_spacing=8)
+        for ep in (season.episodes if season else []):
+            b = EpisodeButton(ep)
+            b.setProperty("copyLink", ep.url)
+            b.clicked.connect(lambda checked=False, btn=b: self._on_ep_clicked(btn))
+            b.setChecked(len(self.ep_buttons) == 0 and idx == 0)
+            flow.add(b)
+            self.ep_buttons.append(b)
+
+        holder = QWidget()
+        hlay = QVBoxLayout(holder)
+        hlay.setContentsMargins(0, 0, 0, 0)
+        hlay.addWidget(flow)
+        self.ep_area.addWidget(holder)
+        self._update_sel()
+
+    def _on_ep_clicked(self, btn: EpisodeButton) -> None:
+        """单击 = 选中并立即播放；Ctrl/Shift + 单击 = 多选（批量下载）。"""
+        from PySide6.QtWidgets import QApplication
+
+        mods = QApplication.keyboardModifiers()
+        if mods & (Qt.ControlModifier | Qt.ShiftModifier):
+            btn.setChecked(not btn.isChecked())
+            self._active_ep = btn.ep if btn.isChecked() else None
+            if hasattr(self, "btn_copy_link"):
+                self.btn_copy_link.setToolTip(
+                    "复制当前集链接" if self._active_ep else "复制当前季链接")
+            self._update_sel()
+            return
+        for b in self.ep_buttons:
+            b.setChecked(b is btn)
+        self._active_ep = btn.ep
+        if hasattr(self, "btn_copy_link"):
+            self.btn_copy_link.setToolTip("复制当前集链接")
+        self._update_sel()
+        if self.detail and btn.ep in self.detail.all_episodes:
+            self.playSeries.emit(self.detail, self.source_id,
+                                 self.detail.all_episodes.index(btn.ep))
+
+    def _toggle_all(self, value: bool) -> None:
+        for b in self.ep_buttons:
+            b.setChecked(value)
+        self._update_sel()
+
+    def _update_sel(self) -> None:
+        n = sum(1 for b in self.ep_buttons if b.isChecked())
+        self.sel_label.setText(f"已选 {n} 集")
+        self.btn_dl.setEnabled(n > 0)
+        self.btn_play.setEnabled(bool(self.ep_buttons))
+
+    def _selected(self) -> List[EpisodeButton]:
+        return [b for b in self.ep_buttons if b.isChecked()]
+
+    def _play_selected_or_first(self) -> None:
+        if not self.detail or not self.ep_buttons:
+            return
+        sel = self._selected()
+        target = sel[0] if sel else self.ep_buttons[0]
+        idx = self.detail.all_episodes.index(target.ep) if target.ep in self.detail.all_episodes else 0
+        self.playSeries.emit(self.detail, self.source_id, idx)
+
+    def _download_selected(self) -> None:
+        if not self.detail:
+            return
+        sel = self._selected()
+        if not sel:
+            self.toast.emit("先选集再下载")
+            return
+        eps = [b.ep for b in sel]
+        # 不在界面线程解析地址：立即把任务放进下载队列，由下载线程解析。
+        self.downloadEpisodes.emit(self.source_id, eps, self.detail.title)
+        self.toast.emit(f"已加入 {len(eps)} 个下载任务")
+
+
+class DownloadsPage(QWidget):
+    toast = Signal(str)
+
+    def __init__(self, manager, parent=None) -> None:
+        super().__init__(parent)
+        self.manager = manager
+        self._rows: List[int] = []
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(22, 18, 22, 14)
+        root.setSpacing(10)
+
+        head, hlay = _page_header("下载", "队列、进度与失败重试")
+        self.stat = QLabel("暂无任务")
+        self.stat.setObjectName("Dim")
+        hlay.addWidget(self.stat)
+        root.addWidget(head)
+
+        tools = QHBoxLayout()
+        tools.setSpacing(8)
+        self.btn_start = primary("开始全部")
+        self.btn_start.clicked.connect(manager.start)
+        self.btn_cancel = ghost("取消选中")
+        self.btn_cancel.clicked.connect(self._cancel_selected)
+        self.btn_retry = ghost("重试失败")
+        self.btn_retry.clicked.connect(lambda: manager.retry())
+        self.btn_clear = ghost("清理已结束")
+        self.btn_clear.clicked.connect(manager.clear_finished)
+        self.btn_remove = ghost("移除选中")
+        self.btn_remove.clicked.connect(self._remove_selected)
+        self.btn_dir = ghost("打开下载目录")
+        self.btn_dir.clicked.connect(manager.open_dir)
+        for w in (self.btn_start, self.btn_cancel, self.btn_retry, self.btn_clear,
+                  self.btn_remove, self.btn_dir):
+            tools.addWidget(w)
+        tools.addStretch(1)
+        root.addLayout(tools)
+
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 1000)
+        self.bar.setFixedHeight(8)
+        self.bar.setTextVisible(False)
+        root.addWidget(self.bar)
+
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(["名称", "状态", "进度", "速度", "剩余", "文件"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setShowGrid(False)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        for i, wdt in ((1, 90), (2, 80), (3, 100), (4, 90), (5, 200)):
+            self.table.setColumnWidth(i, wdt)
+        self.table.doubleClicked.connect(self._open_selected)
+        root.addWidget(self.table, 1)
+
+        manager.jobsChanged.connect(self.refresh)
+        QTimer.singleShot(0, lambda: self.refresh(manager.snapshot()))
+
+    def refresh(self, jobs: List[dict]) -> None:
+        sel_ids = self._selected_ids()
+        self.table.setRowCount(0)
+        self._rows = []
+        running = done = failed = 0
+        total_pct = 0.0
+        for job in jobs:
+            row = self.table.rowCount()
+            self.table.insertRow(row)
+            self._rows.append(int(job["id"]))
+            state = str(job["state"])
+            if state == "run":
+                running += 1
+            elif state == "done":
+                done += 1
+            elif state in ("fail", "cancel"):
+                failed += 1
+            label = {"wait": "排队", "run": "下载中", "pause": "已暂停", "done": "已完成",
+                     "fail": "失败", "cancel": "已取消"}.get(state, state)
+            self._set(row, 0, str(job["title"]))
+            self._set(row, 1, label + (f" · {job.get('detail', '')}"[:38] if job.get("detail") and state in ("fail", "cancel", "run") else ""))
+            self._set(row, 2, f"{float(job['pct']):.0f}%")
+            self._set(row, 3, str(job.get("speed_text") or "—"))
+            self._set(row, 4, str(job.get("eta_text") or "—"))
+            self._set(row, 5, str(job.get("dest") or job.get("detail") or ""))
+            if state == "done":
+                color = QColor(C["ok"])
+            elif state in ("fail", "cancel"):
+                color = QColor(C["err"] if state == "fail" else C["text_mute"])
+            elif state == "run":
+                color = QColor(C["accent_hi"])
+            else:
+                color = QColor(C["text_dim"])
+            self.table.item(row, 1).setForeground(color)
+            total_pct += float(job["pct"])
+        self.stat.setText(f"共 {len(jobs)} 个任务 · 进行中 {running} · 完成 {done} · 异常 {failed}")
+        if jobs:
+            self.bar.setValue(int(total_pct / len(jobs) * 10))
+        else:
+            self.bar.setValue(0)
+        for rid in sel_ids:
+            if rid in self._rows:
+                self.table.selectRow(self._rows.index(rid))
+
+    def _set(self, row: int, col: int, text: str) -> None:
+        item = QTableWidgetItem(text)
+        item.setToolTip(text)
+        self.table.setItem(row, col, item)
+
+    def _selected_ids(self) -> List[int]:
+        ids = []
+        for idx in self.table.selectionModel().selectedRows():
+            if 0 <= idx.row() < len(self._rows):
+                ids.append(self._rows[idx.row()])
+        return ids
+
+    def _cancel_selected(self) -> None:
+        for jid in self._selected_ids():
+            self.manager.cancel(jid)
+
+    def _remove_selected(self) -> None:
+        for jid in self._selected_ids():
+            self.manager.remove(jid)
+
+    def _open_selected(self) -> None:
+        ids = self._selected_ids()
+        if not ids:
+            return
+        for job in self.manager.snapshot():
+            if int(job["id"]) == ids[0] and job.get("dest") and os.path.exists(str(job["dest"])):
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(job["dest"])))
+                return
+        self.toast.emit("该任务还没有生成文件")
+
+
+class LibraryPage(QWidget):
+    playFile = Signal(str)
+    toast = Signal(str)
+
+    def __init__(self, settings: Settings, parent=None) -> None:
+        super().__init__(parent)
+        self.settings = settings
+        self.rows: List[dict] = []
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(22, 18, 22, 14)
+        root.setSpacing(10)
+        head, hlay = _page_header("片库", "已下载到本地的视频")
+        self.count = QLabel("")
+        self.count.setObjectName("Dim")
+        hlay.addWidget(self.count)
+        root.addWidget(head)
+
+        tools = QHBoxLayout()
+        tools.setSpacing(8)
+        self.btn_play = primary("播放")
+        self.btn_play.clicked.connect(self._play_selected)
+        self.btn_folder = ghost("打开所在文件夹")
+        self.btn_folder.clicked.connect(self._open_folder)
+        self.btn_del = ghost("删除文件")
+        self.btn_del.clicked.connect(self._delete)
+        self.btn_refresh = ghost("刷新")
+        self.btn_refresh.clicked.connect(self.reload)
+        self.btn_out = ghost("打开下载目录")
+        self.btn_out.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self.settings.out_dir)))
+        for w in (self.btn_play, self.btn_folder, self.btn_del, self.btn_refresh, self.btn_out):
+            tools.addWidget(w)
+        tools.addStretch(1)
+        root.addLayout(tools)
+
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["文件", "大小", "位置", "修改时间"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setShowGrid(False)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        for i, wdt in ((1, 100), (2, 90), (3, 150)):
+            self.table.setColumnWidth(i, wdt)
+        self.table.doubleClicked.connect(self._play_selected)
+        root.addWidget(self.table, 1)
+        self.reload()
+
+    def reload(self) -> None:
+        out = self.settings.out_dir
+        self.table.setRowCount(0)
+        self.rows = []
+        run_async(lambda: lib.scan(out), self._fill, lambda msg: self.toast.emit(msg))
+
+    def _fill(self, rows: object) -> None:
+        self.rows = list(rows) if rows else []
+        self.table.setRowCount(0)
+        for r in self.rows:
+            row = self.table.rowCount()
+            self.table.insertRow(row)
+            item = QTableWidgetItem(str(r["name"]))
+            item.setToolTip(str(r["path"]))
+            self.table.setItem(row, 0, item)
+            self.table.setItem(row, 1, QTableWidgetItem(human_size(float(r["size"]))))
+            self.table.setItem(row, 2, QTableWidgetItem(str(r.get("folder") or "根目录")))
+            self.table.setItem(row, 3, QTableWidgetItem(str(r["time_text"])))
+        self.count.setText(f"{len(self.rows)} 个文件 · {human_size(sum(float(r['size']) for r in self.rows))}")
+
+    def _selected_row(self) -> Optional[dict]:
+        idx = self.table.selectionModel().selectedRows()
+        if not idx:
+            return None
+        r = idx[0].row()
+        return self.rows[r] if 0 <= r < len(self.rows) else None
+
+    def _play_selected(self) -> None:
+        r = self._selected_row()
+        if r:
+            self.playFile.emit(str(r["path"]))
+
+    def _open_folder(self) -> None:
+        r = self._selected_row()
+        if r:
+            os.startfile(os.path.dirname(str(r["path"])))  # noqa: S606
+
+    def _delete(self) -> None:
+        r = self._selected_row()
+        if not r:
+            return
+        ans = QMessageBox.question(self, "删除文件", f"确定删除 {r['name']} ？")
+        if ans == QMessageBox.Yes:
+            try:
+                os.remove(str(r["path"]))
+            except Exception as exc:  # noqa: BLE001
+                QMessageBox.warning(self, "删除失败", str(exc))
+            self.reload()
+
+
+class SourcesPage(QWidget):
+    toast = Signal(str)
+    changed = Signal()
+
+    def __init__(self, settings: Settings, parent=None) -> None:
+        super().__init__(parent)
+        self.settings = settings
+        self.sources = []
+        self._editing = False
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(22, 18, 22, 14)
+        root.setSpacing(10)
+        root.addWidget(_page_header("片源", "新增站点后会自动尝试识别目录与播放地址")[0])
+
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["启用", "名称", "地址", "类型", "说明"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setShowGrid(False)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        for i, wdt in ((0, 60), (1, 130), (3, 90), (4, 260)):
+            self.table.setColumnWidth(i, wdt)
+        self.table.itemChanged.connect(self._on_item_changed)
+        root.addWidget(self.table, 1)
+
+        form = QFrame()
+        form.setObjectName("Panel")
+        flay = QVBoxLayout(form)
+        flay.setContentsMargins(14, 12, 14, 12)
+        flay.setSpacing(8)
+        row1 = QHBoxLayout()
+        self.url = QLineEdit()
+        self.url.setPlaceholderText("站点首页地址，例如 https://example.com")
+        self.name = QLineEdit()
+        self.name.setPlaceholderText("显示名称（留空自动取域名）")
+        self.name.setFixedWidth(200)
+        self.search_tpl = QLineEdit()
+        self.search_tpl.setPlaceholderText("搜索地址模板（可选），用 {q} 代表关键词")
+        row1.addWidget(QLabel("地址"))
+        row1.addWidget(self.url, 2)
+        row1.addWidget(QLabel("名称"))
+        row1.addWidget(self.name, 1)
+        flay.addLayout(row1)
+        row2 = QHBoxLayout()
+        self.btn_test = ghost("测试解析")
+        self.btn_test.clicked.connect(self._test)
+        self.btn_add = primary("添加片源")
+        self.btn_add.clicked.connect(self._add)
+        row2.addWidget(QLabel("搜索"))
+        row2.addWidget(self.search_tpl, 1)
+        row2.addWidget(self.btn_test)
+        row2.addWidget(self.btn_add)
+        flay.addLayout(row2)
+
+        row3 = QHBoxLayout()
+        self.btn_edit = ghost("编辑选中")
+        self.btn_edit.clicked.connect(self._start_edit)
+        self.btn_delete = ghost("删除选中")
+        self.btn_delete.clicked.connect(self._delete)
+        self.btn_copy_link = link_action()
+        self.btn_copy_link.setToolTip("复制选中片源的站点链接")
+        self.btn_copy_link.clicked.connect(self._copy_selected_link)
+        self.btn_refresh = ghost("重新抓取数据")
+        self.btn_refresh.clicked.connect(self._refresh)
+        row3.addWidget(self.btn_edit)
+        row3.addWidget(self.btn_delete)
+        row3.addWidget(self.btn_copy_link)
+        row3.addWidget(self.btn_refresh)
+        row3.addStretch(1)
+        flay.addLayout(row3)
+        root.addWidget(form)
+        self.reload()
+
+    def reload(self) -> None:
+        self.sources = self.settings.load_sources()
+        self.table.blockSignals(True)
+        self.table.setRowCount(0)
+        for s in self.sources:
+            row = self.table.rowCount()
+            self.table.insertRow(row)
+            chk = QTableWidgetItem()
+            chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
+            chk.setCheckState(Qt.Checked if s.enabled else Qt.Unchecked)
+            self.table.setItem(row, 0, chk)
+            self.table.setItem(row, 1, QTableWidgetItem(s.name))
+            url_item = QTableWidgetItem(s.base)
+            url_item.setData(Qt.UserRole, s.base)
+            url_item.setToolTip(s.base)
+            self.table.setItem(row, 2, url_item)
+            self.table.setItem(row, 3, QTableWidgetItem(s.kind))
+            self.table.setItem(row, 4, QTableWidgetItem(
+                self.settings.source_note(s.id) or ("内置" if s.id in ("youzi", "yeguo") else "")))
+        self.table.blockSignals(False)
+        self.btn_add.setEnabled(True)
+        self.btn_add.setText("保存修改" if self._editing else "添加片源")
+
+    def _selected_index(self) -> Optional[int]:
+        rows = self.table.selectionModel().selectedRows()
+        if not rows:
+            return None
+        row = rows[0].row()
+        return row if 0 <= row < len(self.sources) else None
+
+    def _reset_form(self) -> None:
+        self._editing = False
+        self.url.clear()
+        self.name.clear()
+        self.search_tpl.clear()
+        self.btn_add.setText("添加片源")
+
+    def _start_edit(self) -> None:
+        idx = self._selected_index()
+        if idx is None:
+            self.toast.emit("先在列表里选中一个片源")
+            return
+        s = self.sources[idx]
+        self.url.setText(s.base)
+        self.name.setText(s.name)
+        self.search_tpl.setText(s.search_url or "")
+        self._editing = True
+        self.btn_add.setText("保存修改")
+        self.url.setFocus()
+
+    def _copy_selected_link(self) -> None:
+        idx = self._selected_index()
+        if idx is None:
+            self.toast.emit("先在列表里选中一个片源")
+            return
+        QGuiApplication.clipboard().setText(self.sources[idx].base)
+        self.toast.emit("片源链接已复制")
+
+    def _add(self) -> None:
+        url = self.url.text().strip()
+        if not url.startswith("http"):
+            self.toast.emit("请填写完整的 http(s) 地址")
+            return
+        if self._editing:
+            idx = self._selected_index()
+            if idx is None or idx >= len(self.sources):
+                self._editing = False
+                self.toast.emit("编辑的片源已不存在，请重新选择")
+                self._reset_form()
+                return
+            s = self.sources[idx]
+            host = urlsplit(url).netloc
+            s.base = url.rstrip("/")
+            s.name = self.name.text().strip() or host.split(".")[0]
+            s.kind = "youzi" if "youzidj" in host else "generic"
+            s.search_url = self.search_tpl.text().strip()
+            self.settings.save_sources(self.sources)
+            self.reload()
+            self._reset_form()
+            self.changed.emit()
+            self.toast.emit(f"已保存 {s.name}")
+            return
+        s = self._make_source(url)
+        existing = {x.id for x in self.sources}
+        if s.id in existing:
+            n = 2
+            while f"{s.id}-{n}" in existing:
+                n += 1
+            s.id = f"{s.id}-{n}"
+        self.sources.append(s)
+        self.settings.save_sources(self.sources)
+        self.reload()
+        self._reset_form()
+        self.changed.emit()
+        self.toast.emit(f"已添加 {s.name}")
+
+    def _delete(self) -> None:
+        idx = self._selected_index()
+        if idx is None:
+            self.toast.emit("先在列表里选中一个片源")
+            return
+        s = self.sources[idx]
+        if QMessageBox.question(self, "删除片源", f"确定删除片源「{s.name}」？") != QMessageBox.Yes:
+            return
+        del self.sources[idx]
+        self.settings.save_sources(self.sources)
+        self.reload()
+        self._reset_form()
+        self.changed.emit()
+        self.toast.emit(f"已删除 {s.name}")
+
+    def _refresh(self) -> None:
+        # 清空发现页内存缓存并重新抓取当前所有片源；封面缓存由发现页重抓时覆盖。
+        self.changed.emit()
+        self.toast.emit("正在重新抓取片源数据…")
+
+    def _on_item_changed(self, item: QTableWidgetItem) -> None:
+        if item.column() != 0 or item.row() >= len(self.sources):
+            return
+        self.sources[item.row()].enabled = item.checkState() == Qt.Checked
+        self.settings.save_sources(self.sources)
+        self.changed.emit()
+        self.toast.emit("已更新启用状态")
+
+    def _make_source(self, url: str):
+        from urllib.parse import urlsplit
+
+        from ..domain import Source
+
+        host = urlsplit(url).netloc
+        name = self.name.text().strip() or host.split(".")[0]
+        kind = "youzi" if "youzidj" in host else "generic"
+        sid = host.replace(".", "-")[:32]
+        tpl = self.search_tpl.text().strip()
+        return Source(id=sid, name=name, base=url.rstrip("/"), kind=kind,
+                      search_url=tpl, enabled=True)
+
+    def _test(self) -> None:
+        url = self.url.text().strip()
+        if not url.startswith("http"):
+            self.toast.emit("先填地址再测试")
+            return
+        self.toast.emit("正在探测目录与播放地址…")
+
+        def work():
+            import juhe_discover as disco
+
+            return disco.probe_source(url)
+
+        def ok(res: object) -> None:
+            txt = str(res)
+            self.toast.emit(txt[:140])
+
+        def bad(msg: str) -> None:
+            self.toast.emit(f"探测失败：{msg}")
+
+        run_async(work, ok, bad)
+
+
+class SettingsPage(QWidget):
+    toast = Signal(str)
+    saved = Signal()
+
+    QUALITY = ["自动（最高）", "1080p", "720p", "480p"]
+
+    def __init__(self, settings: Settings, parent=None) -> None:
+        super().__init__(parent)
+        self.settings = settings
+        root = QVBoxLayout(self)
+        root.setContentsMargins(22, 18, 22, 14)
+        root.setSpacing(12)
+        root.addWidget(_page_header("设置", "下载与解析参数")[0])
+
+        panel = QFrame()
+        panel.setObjectName("Panel")
+        grid = QGridLayout(panel)
+        grid.setContentsMargins(18, 16, 18, 16)
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(12)
+
+        grid.addWidget(QLabel("下载目录"), 0, 0)
+        self.out = QLineEdit(self.settings.out_dir)
+        self.btn_pick = ghost("选择…")
+        self.btn_pick.clicked.connect(self._pick)
+        roww = QHBoxLayout()
+        roww.addWidget(self.out, 1)
+        roww.addWidget(self.btn_pick)
+        grid.addLayout(roww, 0, 1, 1, 2)
+
+        grid.addWidget(QLabel("清晰度偏好"), 1, 0)
+        self.quality = QComboBox()
+        self.quality.addItems(self.QUALITY)
+        if self.settings.quality in self.QUALITY:
+            self.quality.setCurrentText(self.settings.quality)
+        grid.addWidget(self.quality, 1, 1)
+
+        grid.addWidget(QLabel("单任务分片并发（1–16）"), 2, 0)
+        self.jobs = QSpinBox()
+        self.jobs.setRange(1, 16)
+        self.jobs.setValue(self.settings.jobs)
+        grid.addWidget(self.jobs, 2, 1)
+
+        grid.addWidget(QLabel("同时下载任务数（1–6）"), 3, 0)
+        self.tasks = QSpinBox()
+        self.tasks.setRange(1, 6)
+        self.tasks.setValue(self.settings.max_tasks)
+        grid.addWidget(self.tasks, 3, 1)
+
+        grid.setColumnStretch(1, 1)
+        root.addWidget(panel)
+
+        acts = QHBoxLayout()
+        self.btn_save = primary("保存设置")
+        self.btn_save.clicked.connect(self._save)
+        acts.addWidget(self.btn_save)
+        acts.addStretch(1)
+        root.addLayout(acts)
+
+        about = QLabel(
+            "聚合影库 4.0 · 原生桌面客户端\n"
+            "界面与播放器全部自绘（PySide6 + QtMultimedia），不含任何网页容器；\n"
+            "片源解析走站点自身接口与直链，不绕过付费墙与 DRM。"
+        )
+        about.setWordWrap(True)
+        about.setStyleSheet(f"color:{C['text_mute']}; font-size:12px; line-height:170%;")
+        root.addWidget(about)
+        root.addStretch(1)
+
+    def _pick(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "选择下载目录", self.settings.out_dir)
+        if d:
+            self.out.setText(d)
+
+    def _save(self) -> None:
+        self.settings.update(
+            out=self.out.text().strip() or self.settings.out_dir,
+            quality=self.quality.currentText(),
+            jobs=int(self.jobs.value()),
+            max_tasks=int(self.tasks.value()),
+        )
+        self.toast.emit("设置已保存")
+        self.saved.emit()
