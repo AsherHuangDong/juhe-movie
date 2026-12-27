@@ -482,6 +482,8 @@ class DownloadManager(QObject):
         done_units = 1 if init_data else 0
         done_duration = 0.0
         got_bytes = len(init_data)
+        with self._lock:
+            job.bytes_ = got_bytes
         t0 = time.time()
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [pool.submit(fetch_one, (i, s)) for i, s in enumerate(segs)]
@@ -503,6 +505,7 @@ class DownloadManager(QObject):
                 with self._lock:
                     job.done = done_units
                     job.pct = pct
+                    job.bytes_ = got_bytes
                     elapsed = max(0.01, time.time() - t0)
                     job.speed = got_bytes / elapsed
                     if total_est > 0 and done_duration > 0:

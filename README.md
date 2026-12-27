@@ -11,7 +11,7 @@
 
 ### 便携版（推荐给普通使用）
 
-从 [GitHub Releases](https://github.com/AsherHuangDong/juhe-movie/releases/latest) 下载 `juhe-movie-4.0.0-win64.zip`，解压到**可写目录**（不要放
+从 [GitHub Releases](https://github.com/AsherHuangDong/juhe-movie/releases/latest) 下载 `juhe-movie-4.0.1-win64.zip`，解压到**可写目录**（不要放
 `Program Files`），双击 `聚合影库.exe`。设置、历史、内容库、片源体检和下载任务都保存在
 exe 同目录；换机时连同这些文件一起复制即可。
 
@@ -45,7 +45,7 @@ pwsh -File scripts\build.ps1
 ```
 
 脚本会先跑单元测试，再用 `juhe.spec` 打 one-dir 包，执行 `聚合影库.exe --self-test`，
-最后生成 `release\juhe-movie-4.0.0-win64.zip` 和 `.sha256`。GitHub Actions 在推送
+最后生成 `release\juhe-movie-4.0.1-win64.zip` 和 `.sha256`。GitHub Actions 在推送
 `v*` 标签时自动构建并发布 Release。
 
 ---
