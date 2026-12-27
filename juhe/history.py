@@ -282,14 +282,20 @@ class HistoryStore:
         except Exception:
             return 0
         ref = self.content.find_episode(title, season_no, episode_no)
-        if not ref:
-            return 0
         with self._lock, self._db() as conn:
-            row = conn.execute(
-                "SELECT position_ms,duration_ms,finished FROM progress "
-                "WHERE work_id=? AND season_no=? AND episode_no=?",
-                (ref.work_id, season_no, episode_no),
-            ).fetchone()
+            row = None
+            if ref:
+                row = conn.execute(
+                    "SELECT position_ms,duration_ms,finished FROM progress "
+                    "WHERE work_id=? AND season_no=? AND episode_no=?",
+                    (ref.work_id, season_no, episode_no),
+                ).fetchone()
+            if row is None:
+                # 迁移失败/旧库只读时仍按旧 key 兜底，不能把历史记录弄丢。
+                row = conn.execute(
+                    "SELECT position_ms,duration_ms,finished FROM progress WHERE key=?",
+                    (content_key(title, season_no, episode_no),),
+                ).fetchone()
         if not row or not row["duration_ms"]:
             return 0
         pos, dur = int(row["position_ms"] or 0), int(row["duration_ms"] or 0)
@@ -323,6 +329,12 @@ class HistoryStore:
                 "FROM progress WHERE work_id=?",
                 (wid,),
             ).fetchall()
+            if not rows:
+                rows = conn.execute(
+                    "SELECT season_no,episode_no,position_ms,duration_ms,finished "
+                    "FROM progress WHERE title_key=?",
+                    (normalize_title(detail.title),),
+                ).fetchall()
         out: Dict[Tuple[int, int], dict] = {}
         for row in rows:
             out[(int(row["season_no"]), int(row["episode_no"]))] = {
@@ -344,6 +356,11 @@ class HistoryStore:
                 "SELECT * FROM progress WHERE work_id=? ORDER BY updated_at DESC",
                 (wid,),
             ).fetchall()
+            if not rows:
+                rows = conn.execute(
+                    "SELECT * FROM progress WHERE title_key=? ORDER BY updated_at DESC",
+                    (normalize_title(detail.title),),
+                ).fetchall()
         if not rows:
             return None
         chosen = rows[0]
