@@ -156,6 +156,8 @@ def _updater_items(root: str) -> tuple[List[dict], Dict[str, dict]]:
         return [], {}
     cfg = _read_json(os.path.join(root, "watchlist.json"), {})
     items = cfg.get("items") if isinstance(cfg, dict) else None
+    if isinstance(items, dict):
+        items = list(items.values())
     cache = _read_json(os.path.join(root, "check_cache.json"), {})
     cache_map: Dict[str, dict] = {}
     if isinstance(cache, dict):
