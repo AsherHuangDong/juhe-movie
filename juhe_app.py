@@ -21,6 +21,15 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 
+def _use_utf8_console() -> None:
+    """CI/重定向环境默认可能是 cp1252，中文版本号会直接抛 UnicodeEncodeError。"""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
+
+
 def _self_test() -> int:
     """打包后自检：核心模块、数据目录和片源适配器都能加载。"""
     import tempfile
@@ -54,6 +63,7 @@ def _self_test() -> int:
 
 
 def main() -> int:
+    _use_utf8_console()
     args = set(sys.argv[1:])
     from juhe.version import APP_NAME, VERSION
 
