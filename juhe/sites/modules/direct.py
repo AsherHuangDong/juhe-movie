@@ -9,6 +9,8 @@ from ..base import Adapter, register
 @register
 class DirectAdapter(Adapter):
     kind = "direct"
+    supports_discover = False
+    supports_search = False
 
     def discover(self, sort: str = "updated", page: int = 1) -> CatalogPage:
         return CatalogPage(sections=[], pages=1, page=1)

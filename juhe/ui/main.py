@@ -106,7 +106,7 @@ class MainWindow(QMainWindow):
         self.detail = DetailPage(self.catalog, self.history)
         self.player = PlayerPage(self.catalog, self.history)
         self.downloads = DownloadsPage(self.manager)
-        self.library = LibraryPage(self.settings)
+        self.library = LibraryPage(self.settings, history=self.history)
         self.sources = SourcesPage(self.settings)
         self.settings_page = SettingsPage(self.settings)
         for page in (self.discover, self.detail, self.player, self.downloads,

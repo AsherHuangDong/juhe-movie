@@ -16,10 +16,12 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComb
                                QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget,
                                QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
+from .. import diagnostics as diag
 from .. import library as lib
-from ..config import Settings
+from ..config import DATA_DIR, Settings
 from ..domain import CatalogItem, Episode, TitleDetail
 from ..history import HistoryEntry, HistoryStore, normalize_title
+from ..health import SourceHealthStore, health_text, health_tip, probe_sources
 from ..net import human_size
 from . import images
 from .async_task import run_async
@@ -577,7 +579,7 @@ class DetailPage(QWidget):
         self._active_ep: Optional[Episode] = None
         self._load_gen = 0
         self._history_map: Dict[Tuple[int, int], dict] = {}
-        self._same_cache: Dict[str, List[TitleDetail]] = {}
+        self._same_cache: Dict[int, List[TitleDetail]] = {}
         self._same_gen = 0
         self._prefer: Optional[Tuple[int, int]] = None
 
@@ -867,14 +869,24 @@ class DetailPage(QWidget):
         self.same_box.hide()
         self.body_lay.addWidget(self.same_box)
 
+        content = self.history.content
+        work_id = content.bind_detail(detail, self.source_id or detail.source_id)
         key = normalize_title(detail.title)
-        cached = self._same_cache.get(key)
+        cached = self._same_cache.get(work_id)
         if cached is not None:
             self._paint_same_sources(detail, cached)
             return
         self._same_gen += 1
         gen = self._same_gen
         title = detail.title
+
+        def same_title(other: str) -> bool:
+            if normalize_title(other) == key:
+                return True
+            if content.match_title(other) == work_id:
+                return True
+            near = content.suggest_title(other, 1, 0.94)
+            return bool(near and near[0][0] == work_id)
 
         def work():
             rows: List[TitleDetail] = []
@@ -883,7 +895,7 @@ class DetailPage(QWidget):
                 match = None
                 for sec in getattr(page, "sections", []) or []:
                     for item in getattr(sec, "items", []) or []:
-                        if normalize_title(getattr(item, "title", "")) == key:
+                        if same_title(getattr(item, "title", "")):
                             match = item
                             break
                     if match:
@@ -894,12 +906,14 @@ class DetailPage(QWidget):
                     other = self.catalog.detail(src.id, match.url)
                 except Exception:  # noqa: BLE001
                     continue
-                if normalize_title(other.title) != key or not other.all_episodes:
+                if not other.all_episodes or not same_title(other.title):
                     continue
                 if not other.source_id:
                     other.source_id = src.id
                 if not other.source_name:
                     other.source_name = src.name
+                confidence = 1.0 if normalize_title(other.title) == key else 0.94
+                content.bind_detail(other, src.id, work_id=work_id, confidence=confidence)
                 rows.append(other)
             rows.sort(key=lambda d: len(d.all_episodes), reverse=True)
             return rows[:8]
@@ -907,9 +921,9 @@ class DetailPage(QWidget):
         def ok(rows: object) -> None:
             if gen != self._same_gen or not self.detail:
                 return
-            if normalize_title(self.detail.title) != key:
+            if content.match_title(self.detail.title) != work_id:
                 return
-            self._same_cache[key] = list(rows)  # type: ignore[arg-type]
+            self._same_cache[work_id] = list(rows)  # type: ignore[index]
             self._paint_same_sources(self.detail, list(rows))  # type: ignore[arg-type]
 
         def bad(_msg: str) -> None:
@@ -1207,9 +1221,11 @@ class LibraryPage(QWidget):
     openDetail = Signal(str, str)
     toast = Signal(str)
 
-    def __init__(self, settings: Settings, parent=None) -> None:
+    def __init__(self, settings: Settings, parent=None,
+                 history: Optional[HistoryStore] = None) -> None:
         super().__init__(parent)
         self.settings = settings
+        self.history = history or HistoryStore()
         self.rows: List[dict] = []
         self.view: List[dict] = []
         self.updater_dir = lib.find_updater_dir()
@@ -1272,7 +1288,7 @@ class LibraryPage(QWidget):
         self.updater_dir = lib.find_updater_dir()
         self._load_gen += 1
         gen = self._load_gen
-        run_async(lambda: lib.scan_series(out, self.updater_dir),
+        run_async(lambda: lib.scan_series(out, self.updater_dir, self.history.content),
                   lambda rows: self._fill(rows) if gen == self._load_gen else None,
                   lambda msg: self.toast.emit(msg))
 
@@ -1464,21 +1480,24 @@ class SourcesPage(QWidget):
         super().__init__(parent)
         self.settings = settings
         self.sources = []
+        self.health = SourceHealthStore()
+        self.health_rows: Dict[str, dict] = {}
+        self._checking = False
         self._editing = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 18, 22, 14)
         root.setSpacing(10)
-        root.addWidget(_page_header("片源", "新增站点后会自动尝试识别目录与播放地址")[0])
+        root.addWidget(_page_header("片源", "契约 + 体检：先看能力，再看现在能不能用")[0])
 
-        self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["启用", "名称", "地址", "类型", "说明"])
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(["启用", "名称", "地址", "类型", "体检", "说明"])
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setShowGrid(False)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        for i, wdt in ((0, 60), (1, 130), (3, 90), (4, 260)):
+        for i, wdt in ((0, 60), (1, 130), (3, 90), (4, 116), (5, 250)):
             self.table.setColumnWidth(i, wdt)
         self.table.itemChanged.connect(self._on_item_changed)
         root.addWidget(self.table, 1)
@@ -1520,19 +1539,24 @@ class SourcesPage(QWidget):
         self.btn_copy_link = link_action()
         self.btn_copy_link.setToolTip("复制选中片源的站点链接")
         self.btn_copy_link.clicked.connect(self._copy_selected_link)
+        self.btn_check = ghost("体检片源")
+        self.btn_check.clicked.connect(self._check_health)
         self.btn_refresh = ghost("重新抓取数据")
         self.btn_refresh.clicked.connect(self._refresh)
         row3.addWidget(self.btn_edit)
         row3.addWidget(self.btn_delete)
         row3.addWidget(self.btn_copy_link)
+        row3.addWidget(self.btn_check)
         row3.addWidget(self.btn_refresh)
         row3.addStretch(1)
         flay.addLayout(row3)
         root.addWidget(form)
         self.reload()
+        QTimer.singleShot(600, self._check_health)
 
     def reload(self) -> None:
         self.sources = self.settings.load_sources()
+        self.health_rows = self.health.load()
         self.table.blockSignals(True)
         self.table.setRowCount(0)
         for s in self.sources:
@@ -1548,7 +1572,12 @@ class SourcesPage(QWidget):
             url_item.setToolTip(s.base)
             self.table.setItem(row, 2, url_item)
             self.table.setItem(row, 3, QTableWidgetItem(s.kind))
-            self.table.setItem(row, 4, QTableWidgetItem(
+            info = self.health_rows.get(s.id) or {}
+            hitem = QTableWidgetItem(health_text(info))
+            hitem.setToolTip(health_tip(info))
+            hitem.setForeground(QColor(C["accent_hi"] if info.get("ok") else C["text_mute"]))
+            self.table.setItem(row, 4, hitem)
+            self.table.setItem(row, 5, QTableWidgetItem(
                 self.settings.source_note(s.id) or ("内置" if s.id in ("youzi", "yeguo") else "")))
         self.table.blockSignals(False)
         self.btn_add.setEnabled(True)
@@ -1641,6 +1670,39 @@ class SourcesPage(QWidget):
         self._reset_form()
         self.changed.emit()
         self.toast.emit(f"已删除 {s.name}")
+
+    def _check_health(self) -> None:
+        if self._checking:
+            return
+        sources = self.settings.load_sources()
+        if not sources:
+            self.toast.emit("还没有片源可体检")
+            return
+        self._checking = True
+        self.btn_check.setEnabled(False)
+        self.btn_check.setText("体检中…")
+
+        def done(rows: object) -> None:
+            self._checking = False
+            self.btn_check.setEnabled(True)
+            self.btn_check.setText("体检片源")
+            data = rows if isinstance(rows, dict) else {}
+            self.health.merge(data)
+            self.reload()
+            ok = sum(1 for r in data.values()
+                     if isinstance(r, dict) and r.get("ok") and r.get("stage") != "skipped")
+            skipped = sum(1 for r in data.values()
+                          if isinstance(r, dict) and r.get("stage") == "skipped")
+            tail = f"，{skipped} 个跳过" if skipped else ""
+            self.toast.emit(f"体检完成：{ok} 个正常{tail}")
+
+        def bad(msg: str) -> None:
+            self._checking = False
+            self.btn_check.setEnabled(True)
+            self.btn_check.setText("体检片源")
+            self.toast.emit(f"体检失败：{msg}")
+
+        run_async(lambda: probe_sources(sources), done, bad)
 
     def _refresh(self) -> None:
         # 清空发现页内存缓存并重新抓取当前所有片源；封面缓存由发现页重抓时覆盖。
@@ -1745,7 +1807,13 @@ class SettingsPage(QWidget):
         acts = QHBoxLayout()
         self.btn_save = primary("保存设置")
         self.btn_save.clicked.connect(self._save)
+        self.btn_diag = ghost("导出诊断")
+        self.btn_diag.clicked.connect(self._diagnose)
+        self.btn_data = ghost("打开数据目录")
+        self.btn_data.clicked.connect(self._open_data)
         acts.addWidget(self.btn_save)
+        acts.addWidget(self.btn_diag)
+        acts.addWidget(self.btn_data)
         acts.addStretch(1)
         root.addLayout(acts)
 
@@ -1773,3 +1841,14 @@ class SettingsPage(QWidget):
         )
         self.toast.emit("设置已保存")
         self.saved.emit()
+
+    def _diagnose(self) -> None:
+        try:
+            path = diag.write_report(self.settings)
+        except Exception as exc:  # noqa: BLE001
+            self.toast.emit(f"诊断导出失败：{exc}")
+            return
+        self.toast.emit(f"诊断已导出：{path}")
+
+    def _open_data(self) -> None:
+        QDesktopServices.openUrl(QUrl.fromLocalFile(DATA_DIR))

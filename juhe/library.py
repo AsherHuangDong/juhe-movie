@@ -9,7 +9,8 @@ import os
 import re
 from typing import Dict, List, Optional
 
-from .history import normalize_title
+from .config import CONTENT_FILE
+from .content import ContentStore, normalize_title
 
 VIDEO_EXT = (".mp4", ".mkv", ".ts", ".mov", ".m4v", ".webm", ".avi")
 
@@ -169,11 +170,17 @@ def _updater_items(root: str) -> tuple[List[dict], Dict[str, dict]]:
 
 
 def _add_file(bucket: Dict[tuple, dict], title: str, season: int, path: str,
-              episode: int = 0, role: str = "download", **extra) -> None:
-    key = (normalize_title(title), max(1, int(season or 1)))
+              episode: int = 0, role: str = "download", content: Optional[ContentStore] = None,
+              **extra) -> None:
+    wid = content.resolve_title(title) if content is not None else 0
+    season_no = max(1, int(season or 1))
+    if content is not None and wid:
+        content.ensure_season(wid, season_no)
+    key = (wid or normalize_title(title), season_no)
     row = bucket.get(key)
     if row is None:
-        row = {"key": key, "title": title, "season": max(1, int(season or 1)),
+        row = {"key": key, "work_id": wid, "title": title,
+               "season": season_no,
                "files": [], "latest_local": 0, "latest_source": 0,
                "source_url": "", "source_id": "", "updater": False,
                "enabled": True, "origin": ""}
@@ -202,8 +209,20 @@ def _add_file(bucket: Dict[tuple, dict], title: str, season: int, path: str,
         row["enabled"] = bool(extra["enabled"])
 
 
-def scan_series(out_dir: str, updater_dir: str = "") -> List[Dict[str, object]]:
+def scan_series(out_dir: str, updater_dir: str = "",
+                content: Optional[ContentStore] = None) -> List[Dict[str, object]]:
     """把下载目录与追更管家成片合并成「一部剧一行」的剧集化片库。"""
+    if content is not None:
+        return _scan_series(out_dir, updater_dir, content)
+    store = ContentStore(CONTENT_FILE)
+    try:
+        return _scan_series(out_dir, updater_dir, store)
+    finally:
+        store.close()
+
+
+def _scan_series(out_dir: str, updater_dir: str,
+                 store: ContentStore) -> List[Dict[str, object]]:
     bucket: Dict[tuple, dict] = {}
 
     # 1) 追更管家清单：成片文件 + 本地/源最新集
@@ -226,7 +245,7 @@ def scan_series(out_dir: str, updater_dir: str = "") -> List[Dict[str, object]]:
                       source_url=str(item.get("url") or ""),
                       source_id=str(item.get("source_id") or ""),
                       updater=True, origin=origin,
-                      enabled=bool(item.get("enabled", True)))
+                      enabled=bool(item.get("enabled", True)), content=store)
         else:
             # 没有成片也保留条目，便于看到「有追更但本地没有文件」
             _add_file(bucket, title, season, "", episode=have, role="missing",
@@ -234,7 +253,7 @@ def scan_series(out_dir: str, updater_dir: str = "") -> List[Dict[str, object]]:
                       source_url=str(item.get("url") or ""),
                       source_id=str(item.get("source_id") or ""),
                       updater=True, origin=origin,
-                      enabled=bool(item.get("enabled", True)))
+                      enabled=bool(item.get("enabled", True)), content=store)
 
     # 2) 下载目录：按文件名解析剧名/季/集，补到同一部剧
     known_paths = {str(f["path"]) for row in bucket.values() for f in row["files"] if f.get("path")}
@@ -246,10 +265,13 @@ def scan_series(out_dir: str, updater_dir: str = "") -> List[Dict[str, object]]:
         season = int(row.get("season") or 1)
         episode = int(row.get("end") or row.get("episode") or 0)
         _add_file(bucket, title, season, path, episode=episode, role="download",
-                  origin="下载")
+                  origin="下载", content=store)
 
     rows: List[Dict[str, object]] = []
     for row in bucket.values():
+        wid = int(row.get("work_id") or 0)
+        if wid:
+            row["title"] = store.work_title(wid) or row["title"]
         files = [f for f in row["files"] if f.get("path")]
         files.sort(key=lambda f: (int(f.get("episode") or 0), float(f.get("mtime") or 0)), reverse=True)
         merged_files = [f for f in files if f.get("role") == "merged"]

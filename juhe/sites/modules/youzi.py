@@ -46,6 +46,7 @@ class YouziAdapter(Adapter):
     kind = "youzi"
     aliases = ("youzi",)
     domains = ("youzidj.com",)
+    session_hint = "可导入 Brave/Chrome/Edge 或已保存会话，降低 429 概率"
 
     def __init__(self, source) -> None:
         super().__init__(source)

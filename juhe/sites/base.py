@@ -43,6 +43,10 @@ class Adapter:
     kind = "generic"
     aliases: tuple = ()
     domains: tuple = ()
+    requires_session = False
+    session_hint = ""
+    supports_search = True
+    supports_discover = True
 
     def __init__(self, source: Source) -> None:
         self.source = source
@@ -103,6 +107,23 @@ class Adapter:
 
     def describe(self) -> Dict[str, str]:
         return {"kind": self.kind, "name": self.source.name, "base": self.source.base}
+
+    def contract(self) -> Dict[str, object]:
+        """片源能力清单：给体检/片源页/后续插件化用，不参与抓取。"""
+        return {
+            "id": self.source.id,
+            "name": self.source.name,
+            "kind": self.kind,
+            "base": self.source.base,
+            "domains": list(self.domains),
+            "discover": bool(self.supports_discover),
+            "search": bool(self.supports_search),
+            "detail": True,
+            "resolve": True,
+            "paging": True,
+            "session_required": bool(self.requires_session),
+            "session_hint": self.session_hint,
+        }
 
 
 def normalize_cover(url: str, base: str) -> str:
