@@ -41,4 +41,9 @@ jobs:
           $assets = Get-ChildItem -LiteralPath release -File |
             Where-Object { $_.Extension -in ".zip", ".sha256" } |
             ForEach-Object { $_.FullName }
-          gh release create $tag @assets --title "聚合影库 $tag" --generate-notes
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @assets --clobber
+          } else {
+            gh release create $tag @assets --title "聚合影库 $tag" --generate-notes
+          }

@@ -7,8 +7,8 @@
       pwsh -File scripts\build.ps1 -Python "C:\...\python.exe"
 
   产物：
-      release\聚合影库-<version>-win64.zip
-      release\聚合影库-<version>-win64.zip.sha256
+      release\juhe-movie-<version>-win64.zip
+      release\juhe-movie-<version>-win64.zip.sha256
 #>
 param(
     [string]$Python = ""
@@ -101,7 +101,7 @@ $Readme = @"
 "@
 Set-Content -LiteralPath (Join-Path $Stage "使用说明.txt") -Value $Readme -Encoding UTF8
 
-$Zip = Join-Path $Release "聚合影库-$Version-win64.zip"
+$Zip = Join-Path $Release "juhe-movie-$Version-win64.zip"
 Compress-Archive -LiteralPath $Stage -DestinationPath $Zip -CompressionLevel Optimal
 $Hash = (Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash.ToLowerInvariant()
 Set-Content -LiteralPath "$Zip.sha256" -Value "$Hash  $(Split-Path -Leaf $Zip)" -Encoding UTF8
