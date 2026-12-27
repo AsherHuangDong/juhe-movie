@@ -11,7 +11,7 @@
 
 ### 便携版（推荐给普通使用）
 
-从 GitHub Releases 下载 `juhe-movie-4.0.0-win64.zip`，解压到**可写目录**（不要放
+从 [GitHub Releases](https://github.com/AsherHuangDong/juhe-movie/releases/latest) 下载 `juhe-movie-4.0.0-win64.zip`，解压到**可写目录**（不要放
 `Program Files`），双击 `聚合影库.exe`。设置、历史、内容库、片源体检和下载任务都保存在
 exe 同目录；换机时连同这些文件一起复制即可。
 
