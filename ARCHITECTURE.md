@@ -127,6 +127,11 @@ FFmpeg 自己完成 AES-128 解密与 fMP4 解复用；本地文件转成 `file:
   真实连续缓存到的时长，命中缓存的分片按 206 Range 响应，点击已加载区间不会再走外网。分片缓存淘汰会同步
   从进度条撤回。只有本地文件才用 `bufferProgress` 兜底；远端流不再用固定百分比伪造加载区间。
   换集/切线路时清空旧区间并停掉旧预取线程，避免旧进度或旧缓冲残留。
+- **解析缓存与预解析**：`juhe/playback.py::ResolveCache` 只在内存保存 `PlaySpec`，
+  键含片源/作品详情页/集/线路/集地址，TTL 15 分钟、LRU 32 条；播到 85% 时后台解析
+  下一集，切集命中后不再等网络。预解析失败静默，不影响当前集。播放出错时丢弃当前集
+  缓存，避免复用过期签名地址。同一片源的 `CatalogService.resolve()` 按 source_id 串行，
+  防止预解析和手动切集并发读写共享的 `requests.Session`。
 - **选集栏**：普通窗口右侧 212px 编号网格，当前集高亮，可收起；全屏强制隐藏。
 - **真全屏**：`fullscreenRequested` → 主窗口隐藏 sidebar + 状态栏 + 调用 `showFullScreen()`，
   `PlayerPage.apply_fullscreen` 再隐藏顶部条、选集栏和「选集」按钮；画面铺满整屏，

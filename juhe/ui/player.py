@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (QAbstractButton, QApplication, QFrame, QGridLayou
 from ..domain import Episode, PlaySpec, TitleDetail
 from ..history import HistoryStore, format_clock
 from ..net import StreamServer
+from ..playback import ResolveCache
 from .async_task import run_async
 from .theme import C
 from .widgets import link_icon
@@ -848,6 +849,9 @@ class PlayerPage(QWidget):
         self._resume_override: Optional[int] = None
         self._last_history_save = 0.0
         self._history_key = ""
+        self._resolved = ResolveCache()
+        self._prefetching: set[str] = set()
+        self._prefetch_tried: set[str] = set()
 
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
@@ -1009,6 +1013,9 @@ class PlayerPage(QWidget):
         # 把“新详情 + 旧媒体”写成一条错误记录。
         self._save_progress(force=True)
         self.spec = None
+        self._resolved.clear()
+        self._prefetching.clear()
+        self._prefetch_tried.clear()
         self._resume_override = resume_ms
         self.detail = detail
         self.source_id = source_id
@@ -1027,6 +1034,9 @@ class PlayerPage(QWidget):
         self.spec = None
         self.detail = None
         self._resume_override = None
+        self._resolved.clear()
+        self._prefetching.clear()
+        self._prefetch_tried.clear()
         self._history_key = ""
         self._pending_seek = 0
         self.rail.refresh(None, 0)
@@ -1117,6 +1127,23 @@ class PlayerPage(QWidget):
             self.top.raise_()
             self.controls.raise_()
 
+    def _episode_cache_key(self, index: int, line: Optional[int] = None) -> str:
+        """缓存键包含片源、作品详情页、集、线路和集地址，换源不会串片。"""
+        if not self.detail:
+            return ""
+        episodes = self.detail.all_episodes
+        if not 0 <= int(index) < len(episodes):
+            return ""
+        ep = episodes[int(index)]
+        base = self.detail.url or self.detail.page_url or self.detail.title
+        return "|".join((
+            str(self.source_id or ""),
+            str(base or ""),
+            str(int(index)),
+            str(self.line if line is None else int(line)),
+            str(ep.url or ep.episode_id or ""),
+        ))
+
     def _load(self, index: int) -> None:
         if not self.detail:
             return
@@ -1141,6 +1168,13 @@ class PlayerPage(QWidget):
         self._prepare_new_media()
         self._resolve_gen += 1
         gen = self._resolve_gen
+        cache_key = self._episode_cache_key(self.index)
+        cached = self._resolved.get(cache_key)
+        if cached is not None:
+            # 预解析命中：不再等网络，直接挂到播放器；仍走一次 gen 校验，
+            # 防止用户连续切集时旧缓存覆盖新集。
+            QTimer.singleShot(0, lambda: self._apply_spec(cached) if gen == self._resolve_gen else None)
+            return
 
         def resolve():
             return self.catalog.resolve(self.source_id, ep, self.line)
@@ -1148,6 +1182,7 @@ class PlayerPage(QWidget):
         def ok(spec: object) -> None:
             if gen != self._resolve_gen:
                 return
+            self._resolved.put(cache_key, spec)  # type: ignore[arg-type]
             self._apply_spec(spec)  # type: ignore[arg-type]
 
         def bad(msg: str) -> None:
@@ -1160,6 +1195,36 @@ class PlayerPage(QWidget):
                 self._try_fallback(msg)
 
         run_async(resolve, ok, bad)
+
+    def _maybe_prefetch(self, pos: int) -> None:
+        """播到 85% 后静默解析下一集，只放内存；失败不影响当前播放。"""
+        if not self.detail or self._loading:
+            return
+        episodes = self.detail.all_episodes
+        nxt = self.index + 1
+        if nxt >= len(episodes):
+            return
+        dur = int(self.player.duration())
+        if dur <= 0 or int(pos) < dur * 0.85:
+            return
+        key = self._episode_cache_key(nxt)
+        if not key or key in self._prefetch_tried or self._resolved.get(key) is not None:
+            return
+        self._prefetch_tried.add(key)
+        self._prefetching.add(key)
+        source_id, line, ep = self.source_id, self.line, episodes[nxt]
+
+        def work():
+            return self.catalog.resolve(source_id, ep, line)
+
+        def ok(spec: object) -> None:
+            self._prefetching.discard(key)
+            self._resolved.put(key, spec)  # type: ignore[arg-type]
+
+        def bad(_msg: str) -> None:
+            self._prefetching.discard(key)
+
+        run_async(work, ok, bad)
 
     def _try_fallback(self, reason: str) -> None:
         """当前源解析失败时，按标题到其它源找同名作品并续播同一集。"""
@@ -1342,6 +1407,7 @@ class PlayerPage(QWidget):
         # 位置变化时同步刷新缓冲区间；有些后端不会持续发 bufferProgressChanged。
         self._sync_buffer()
         self._save_progress()
+        self._maybe_prefetch(pos)
 
     def _on_duration(self, dur: int) -> None:
         self.controls.seek.set_range(max(0, dur))
@@ -1432,6 +1498,8 @@ class PlayerPage(QWidget):
                 self._sync_center()
 
     def _on_error(self, error, message: str) -> None:
+        # 签名地址可能过期或被片源拒绝；把这集缓存丢掉，重新解析时不再复用坏地址。
+        self._resolved.pop(self._episode_cache_key(self.index))
         self._finish_loading()
         self.status.setText("播放出错")
         self._show_hint(f"播放出错：{message or error}\n可切换线路或重新解析。", retry=True)

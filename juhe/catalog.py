@@ -19,6 +19,7 @@ class CatalogService:
         self._lock = threading.RLock()
         self._sources: List[Source] = []
         self._adapters: Dict[str, object] = {}
+        self._resolve_locks: Dict[str, threading.Lock] = {}
         self.refresh()
 
     def refresh(self) -> None:
@@ -90,7 +91,12 @@ class CatalogService:
         return self._adapter(source_id).detail(url)
 
     def resolve(self, source_id: str, episode: Episode, line: int = 0, quality: str = "") -> PlaySpec:
-        return self._adapter(source_id).resolve(episode, line, quality)
+        # 同一片源串行解析：下一集预解析和用户手动切集可能同时发生，
+        # 而部分站点适配器共用 requests.Session，不能并发读写登录态。
+        with self._lock:
+            source_lock = self._resolve_locks.setdefault(source_id, threading.Lock())
+        with source_lock:
+            return self._adapter(source_id).resolve(episode, line, quality)
 
     def cover_bytes(self, source_id: str, url: str) -> bytes:
         """封面字节；站点若对图片整体加密，由适配器负责还原。"""
