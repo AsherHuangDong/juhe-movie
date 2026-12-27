@@ -133,6 +133,7 @@ class MainWindow(QMainWindow):
         self.player.toast.connect(self._toast)
         self.player.fullscreenRequested.connect(self._set_player_fullscreen)
         self.library.playFile.connect(self._play_file)
+        self.library.openDetail.connect(self._open_detail)
         self.library.toast.connect(self._toast)
         self.sources.toast.connect(self._toast)
         self.sources.changed.connect(self._sources_changed)
@@ -150,7 +151,7 @@ class MainWindow(QMainWindow):
         self._last_detail: Optional[tuple] = None
         QTimer.singleShot(0, lambda: self.discover.reload(1))
         self._refresh_timer = QTimer(self)
-        self._refresh_timer.setInterval(6000)
+        self._refresh_timer.setInterval(15000)
         self._refresh_timer.timeout.connect(self.library.reload)
         self._refresh_timer.start()
 
@@ -166,6 +167,8 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentWidget(page)
         if key == "discover":
             self.discover.reload_history()
+        elif key == "library":
+            self.library.reload()
 
     def _open_detail(self, source_id: str, url: str) -> None:
         self._last_detail = (source_id, url)

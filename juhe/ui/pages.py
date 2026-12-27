@@ -12,7 +12,7 @@ from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDialog,
                                QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView,
-                               QInputDialog, QLabel, QLineEdit, QMessageBox, QProgressBar,
+                               QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox, QProgressBar,
                                QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget,
                                QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
@@ -1204,17 +1204,24 @@ class DownloadsPage(QWidget):
 
 class LibraryPage(QWidget):
     playFile = Signal(str)
+    openDetail = Signal(str, str)
     toast = Signal(str)
 
     def __init__(self, settings: Settings, parent=None) -> None:
         super().__init__(parent)
         self.settings = settings
         self.rows: List[dict] = []
+        self.view: List[dict] = []
+        self.updater_dir = lib.find_updater_dir()
+        self._load_gen = 0
 
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 18, 22, 14)
         root.setSpacing(10)
-        head, hlay = _page_header("片库", "已下载到本地的视频")
+        sub = "追更管家成片 + 本地下载，按剧集聚合"
+        if self.updater_dir:
+            sub += " · 已连接追更管家"
+        head, hlay = _page_header("片库", sub)
         self.count = QLabel("")
         self.count.setObjectName("Dim")
         hlay.addWidget(self.count)
@@ -1222,29 +1229,39 @@ class LibraryPage(QWidget):
 
         tools = QHBoxLayout()
         tools.setSpacing(8)
+        self.search = SearchEdit()
+        self.search.setPlaceholderText("搜索片库剧名")
+        self.search.setFixedWidth(280)
+        self.search.searchChanged.connect(lambda _=None: self._apply_filter())
+        tools.addWidget(self.search)
+        self.filter = QComboBox()
+        self.filter.addItems(["全部", "落后源", "已最新", "仅本地"])
+        self.filter.currentIndexChanged.connect(lambda _=None: self._apply_filter())
+        tools.addWidget(self.filter)
         self.btn_play = primary("播放")
         self.btn_play.clicked.connect(self._play_selected)
         self.btn_folder = ghost("打开所在文件夹")
         self.btn_folder.clicked.connect(self._open_folder)
-        self.btn_del = ghost("删除文件")
-        self.btn_del.clicked.connect(self._delete)
         self.btn_refresh = ghost("刷新")
         self.btn_refresh.clicked.connect(self.reload)
-        self.btn_out = ghost("打开下载目录")
-        self.btn_out.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self.settings.out_dir)))
-        for w in (self.btn_play, self.btn_folder, self.btn_del, self.btn_refresh, self.btn_out):
+        self.btn_updater = ghost("打开追更管家")
+        self.btn_updater.clicked.connect(self._open_updater)
+        for w in (self.btn_play, self.btn_folder, self.btn_refresh, self.btn_updater):
             tools.addWidget(w)
         tools.addStretch(1)
         root.addLayout(tools)
 
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["文件", "大小", "位置", "修改时间"])
+        self.table = QTableWidget(0, 8)
+        self.table.setHorizontalHeaderLabels(
+            ["作品", "季", "本地最新", "源最新", "文件 / 大小", "来源", "更新时间", "状态"])
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setShowGrid(False)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._menu)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        for i, wdt in ((1, 100), (2, 90), (3, 150)):
+        for i, wdt in ((1, 62), (2, 78), (3, 70), (4, 145), (5, 130), (6, 152), (7, 86)):
             self.table.setColumnWidth(i, wdt)
         self.table.doubleClicked.connect(self._play_selected)
         root.addWidget(self.table, 1)
@@ -1252,52 +1269,191 @@ class LibraryPage(QWidget):
 
     def reload(self) -> None:
         out = self.settings.out_dir
-        self.table.setRowCount(0)
-        self.rows = []
-        run_async(lambda: lib.scan(out), self._fill, lambda msg: self.toast.emit(msg))
+        self.updater_dir = lib.find_updater_dir()
+        self._load_gen += 1
+        gen = self._load_gen
+        run_async(lambda: lib.scan_series(out, self.updater_dir),
+                  lambda rows: self._fill(rows) if gen == self._load_gen else None,
+                  lambda msg: self.toast.emit(msg))
 
     def _fill(self, rows: object) -> None:
         self.rows = list(rows) if rows else []
+        self._apply_filter()
+
+    def _status(self, row: dict) -> Tuple[str, str]:
+        local = int(row.get("latest_local") or 0)
+        source = int(row.get("latest_source") or 0)
+        if not row.get("path"):
+            return "无文件", C["text_dim"]
+        if not row.get("enabled", True):
+            return "已停用", C["text_dim"]
+        if source and local < source:
+            return f"落后 {source - local} 集", C["err"]
+        if source and local >= source:
+            return "已最新", C["accent_hi"]
+        return "仅本地", C["text_mute"]
+
+    def _apply_filter(self) -> None:
+        q = self.search.text().strip().lower()
+        mode = self.filter.currentText()
+        out = []
+        for row in self.rows:
+            title = str(row.get("title") or "")
+            if q and q not in title.lower():
+                continue
+            status, _ = self._status(row)
+            if mode == "落后源" and not status.startswith("落后"):
+                continue
+            if mode == "已最新" and status != "已最新":
+                continue
+            if mode == "仅本地" and status not in ("仅本地", "无文件"):
+                continue
+            out.append(row)
+        self.view = out
+        self._fill_table()
+
+    def _fill_table(self) -> None:
         self.table.setRowCount(0)
-        for r in self.rows:
-            row = self.table.rowCount()
-            self.table.insertRow(row)
-            item = QTableWidgetItem(str(r["name"]))
-            item.setToolTip(str(r["path"]))
-            self.table.setItem(row, 0, item)
-            self.table.setItem(row, 1, QTableWidgetItem(human_size(float(r["size"]))))
-            self.table.setItem(row, 2, QTableWidgetItem(str(r.get("folder") or "根目录")))
-            self.table.setItem(row, 3, QTableWidgetItem(str(r["time_text"])))
-        self.count.setText(f"{len(self.rows)} 个文件 · {human_size(sum(float(r['size']) for r in self.rows))}")
+        for row in self.view:
+            r = self.table.rowCount()
+            self.table.insertRow(r)
+            title = str(row.get("title") or "")
+            local = int(row.get("latest_local") or 0)
+            source = int(row.get("latest_source") or 0)
+            files = row.get("files") or []
+            size = human_size(float(row.get("size") or 0))
+            name = str(row.get("name") or "")
+            item = QTableWidgetItem(title)
+            item.setToolTip(f"{title}\n{name}\n{row.get('folder') or ''}")
+            item.setData(Qt.UserRole, row)
+            self.table.setItem(r, 0, item)
+            self.table.setItem(r, 1, QTableWidgetItem(f"第 {int(row.get('season') or 1)} 季"))
+            self.table.setItem(r, 2, QTableWidgetItem(f"第 {local} 集" if local else "—"))
+            self.table.setItem(r, 3, QTableWidgetItem(f"第 {source} 集" if source else "—"))
+            self.table.setItem(r, 4, QTableWidgetItem(f"{len(files)} 个 · {size}"))
+            self.table.setItem(r, 5, QTableWidgetItem(str(row.get("origin") or "")))
+            self.table.setItem(r, 6, QTableWidgetItem(str(row.get("time_text") or "")))
+            status, color = self._status(row)
+            st = QTableWidgetItem(status)
+            st.setForeground(QColor(color))
+            self.table.setItem(r, 7, st)
+        total = sum(float(r.get("size") or 0) for r in self.view)
+        self.count.setText(f"{len(self.view)} 部 · {human_size(total)}")
 
     def _selected_row(self) -> Optional[dict]:
         idx = self.table.selectionModel().selectedRows()
         if not idx:
             return None
         r = idx[0].row()
-        return self.rows[r] if 0 <= r < len(self.rows) else None
+        return self.view[r] if 0 <= r < len(self.view) else None
 
     def _play_selected(self) -> None:
-        r = self._selected_row()
-        if r:
-            self.playFile.emit(str(r["path"]))
+        row = self._selected_row()
+        if not row:
+            return
+        path = str(row.get("path") or "")
+        if not path or not os.path.isfile(path):
+            self.toast.emit("本地文件不存在，可能已被移动或删除")
+            return
+        self.playFile.emit(path)
+
+    def _latest_download(self, row: dict) -> str:
+        files = [f for f in (row.get("files") or [])
+                 if f.get("role") == "download" and f.get("path")]
+        files.sort(key=lambda f: (int(f.get("episode") or 0), float(f.get("mtime") or 0)),
+                   reverse=True)
+        return str(files[0]["path"]) if files else ""
+
+    def _play_latest(self) -> None:
+        row = self._selected_row()
+        if not row:
+            return
+        path = self._latest_download(row) or str(row.get("path") or "")
+        if not path or not os.path.isfile(path):
+            self.toast.emit("本地文件不存在，可能已被移动或删除")
+            return
+        self.playFile.emit(path)
 
     def _open_folder(self) -> None:
-        r = self._selected_row()
-        if r:
-            os.startfile(os.path.dirname(str(r["path"])))  # noqa: S606
+        row = self._selected_row()
+        if row and row.get("path"):
+            os.startfile(os.path.dirname(str(row["path"])))  # noqa: S606
 
     def _delete(self) -> None:
-        r = self._selected_row()
-        if not r:
+        row = self._selected_row()
+        if not row or not row.get("path"):
             return
-        ans = QMessageBox.question(self, "删除文件", f"确定删除 {r['name']} ？")
-        if ans == QMessageBox.Yes:
-            try:
-                os.remove(str(r["path"]))
-            except Exception as exc:  # noqa: BLE001
-                QMessageBox.warning(self, "删除失败", str(exc))
-            self.reload()
+        if row.get("updater"):
+            self.toast.emit("追更管家成片请在追更管家里处理，片库不直接删除")
+            return
+        path = str(row["path"])
+        ans = QMessageBox.question(self, "删除文件", f"确定删除 {os.path.basename(path)} ？")
+        if ans != QMessageBox.Yes:
+            return
+        try:
+            os.remove(path)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "删除失败", str(exc))
+        self.reload()
+
+    def _open_updater(self) -> None:
+        if not self.updater_dir:
+            self.toast.emit("没有找到追更管家目录，可设置环境变量 JUHE_UPDATER_DIR")
+            return
+        app = os.path.join(self.updater_dir, "app.py")
+        if not os.path.isfile(app):
+            self.toast.emit("追更管家入口 app.py 不存在")
+            return
+        import sys
+        exe = sys.executable
+        if exe.lower().endswith("python.exe"):
+            exe = exe[:-10] + "pythonw.exe"
+        try:
+            import subprocess
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.Popen([exe, app], cwd=self.updater_dir, creationflags=flags)
+            self.toast.emit("已打开追更管家")
+        except Exception as exc:  # noqa: BLE001
+            self.toast.emit(f"打开追更管家失败：{exc}")
+
+    def _menu(self, pos) -> None:
+        row = self._selected_row()
+        if not row:
+            return
+        menu = QMenu(self)
+        act_play = menu.addAction("播放" + ("成片" if any(
+            f.get("role") == "merged" for f in (row.get("files") or [])) else "最新集"))
+        act_latest = menu.addAction("播放本地最新下载集")
+        act_detail = menu.addAction("查看片源详情")
+        act_folder = menu.addAction("打开所在文件夹")
+        act_link = menu.addAction("复制剧集链接")
+        act_updater = menu.addAction("打开追更管家")
+        act_out = menu.addAction("打开下载目录")
+        menu.addSeparator()
+        act_del = menu.addAction("删除本地下载文件")
+        act_detail.setEnabled(bool(row.get("source_id") and row.get("source_url")))
+        act_link.setEnabled(bool(row.get("source_url")))
+        act_latest.setEnabled(bool(self._latest_download(row)))
+        act_del.setEnabled(not bool(row.get("updater")))
+        act = menu.exec(self.table.viewport().mapToGlobal(pos))
+        if act == act_play:
+            self._play_selected()
+        elif act == act_latest:
+            self._play_latest()
+        elif act == act_detail:
+            self.openDetail.emit(str(row.get("source_id") or ""),
+                                 str(row.get("source_url") or ""))
+        elif act == act_folder:
+            self._open_folder()
+        elif act == act_link:
+            QGuiApplication.clipboard().setText(str(row.get("source_url") or ""))
+            self.toast.emit("已复制剧集链接")
+        elif act == act_updater:
+            self._open_updater()
+        elif act == act_out:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self.settings.out_dir))
+        elif act == act_del:
+            self._delete()
 
 
 class SourcesPage(QWidget):
