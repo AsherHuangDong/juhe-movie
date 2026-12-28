@@ -125,6 +125,15 @@ class PosterCard(QFrame):
         self.cover.set_text(item.title)
         self.cover.load(item.cover, cover_bytes, referer=item.url)
         lay.addWidget(self.cover)
+        count = int(getattr(item, "source_count", 1) or 1)
+        if count > 1:
+            badge = QLabel(f"{count} 源", self.cover)
+            badge.setStyleSheet(
+                "background:rgba(10,14,22,0.78); color:#eaf0ff; border:1px solid rgba(255,255,255,0.20);"
+                "border-radius:6px; padding:1px 6px; font-size:10px; font-weight:600;")
+            badge.adjustSize()
+            badge.move(max(4, self.cover.width() - badge.width() - 6), 6)
+            badge.raise_()
 
         title = QLabel(item.title or "未命名")
         title.setWordWrap(False)

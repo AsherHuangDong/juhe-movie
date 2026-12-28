@@ -25,5 +25,23 @@
     "search_url": "",
     "enabled": false,
     "note": "粘贴 mp4/m3u8 地址即用"
+  },
+  {
+    "id": "lizhidj-com",
+    "name": "荔枝短剧",
+    "base": "https://lizhidj.com",
+    "kind": "litchi",
+    "search_url": "https://lizhidj.com/search?q={q}",
+    "enabled": true,
+    "note": "站内 API：目录/搜索/详情/公开集播放与下载；App 专享集不绕过"
+  },
+  {
+    "id": "2048ai-vip",
+    "name": "2048ai",
+    "base": "https://2048ai.vip/media",
+    "kind": "madou",
+    "search_url": "",
+    "enabled": true,
+    "note": "站内 API：AI短剧目录/搜索/剧集详情/播放；封面 XOR 还原，m3u8 走站内解码网关"
   }
 ]

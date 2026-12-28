@@ -81,6 +81,13 @@ def adapter_for(source: Source) -> Adapter:
     return GenericAdapter(source)
 
 
+def kind_for_url(base: str, fallback: str = "generic") -> str:
+    """按已知域名给出适配器 kind，供片源页添加时落库。"""
+    load_all()
+    cls = _by_domain(base)
+    return str(getattr(cls, "kind", "") or fallback) if cls is not None else fallback
+
+
 def active_sources(settings: Settings) -> List[Source]:
     return [s for s in settings.load_sources() if s.enabled and s.kind != "direct"]
 
@@ -112,5 +119,5 @@ def load_errors() -> Dict[str, str]:
     return dict(LOAD_ERRORS)
 
 
-__all__ = ["adapter_for", "active_sources", "adapter_map", "load_all", "known_kinds",
+__all__ = ["adapter_for", "kind_for_url", "active_sources", "adapter_map", "load_all", "known_kinds",
            "describe_registry", "load_errors", "Adapter"]

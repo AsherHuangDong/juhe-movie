@@ -18,12 +18,12 @@ from PySide6.QtCore import QEvent, QPoint, QRect, QSize, QSizeF, Qt, QTimer, Sig
 from PySide6.QtGui import (QColor, QFont, QKeySequence, QLinearGradient, QPainter,
                           QPainterPath, QPen, QPixmap, QShortcut)
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
-from PySide6.QtWidgets import (QAbstractButton, QApplication, QFrame, QGridLayout,
+from PySide6.QtWidgets import (QAbstractButton, QApplication, QComboBox, QFrame, QGridLayout,
                                QHBoxLayout, QLabel, QMenu, QPushButton, QScrollArea,
                                QSizePolicy, QSlider, QToolButton, QVBoxLayout, QWidget)
 
 from ..config import PLAYBACK_FILE
-from ..domain import Episode, PlaySpec, TitleDetail
+from ..domain import CatalogItem, Episode, PlaySpec, TitleDetail
 from ..errors import humanize_error
 from ..history import HistoryStore, format_clock, normalize_title
 from ..net import StreamServer
@@ -982,6 +982,10 @@ class PlayerPage(QWidget):
         self._prefetch_tried: set[str] = set()
         self._alt_gen = 0
         self._alt_cache: dict[str, List[TitleDetail]] = {}
+        self.variants: List[CatalogItem] = []
+        self._source_gen = 0
+        self._auto_switch_done = False
+        self._auto_tried: set = set()
 
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
@@ -1022,6 +1026,19 @@ class PlayerPage(QWidget):
         self.badge.setStyleSheet(
             "color:#bcd0ff; background:rgba(77,124,255,0.18); border:1px solid rgba(77,124,255,0.45);"
             "border-radius:6px; padding:2px 7px; font-size:11px;")
+        self.source_box = QComboBox(self.top)
+        self.source_box.setFixedWidth(138)
+        self.source_box.setCursor(Qt.PointingHandCursor)
+        self.source_box.setToolTip("切换播放源，保持当前季/集和进度")
+        self.source_box.setStyleSheet(
+            "QComboBox{background:rgba(15,20,30,0.86);color:#e8ecf4;border:1px solid rgba(255,255,255,0.18);"
+            "border-radius:6px;padding:3px 8px;font-size:12px;}"
+            "QComboBox:hover{border-color:#4d7cff;}"
+            "QComboBox::drop-down{border:0;width:18px;}"
+            "QComboBox QAbstractItemView{background:#171b23;color:#e8ecf4;border:1px solid #2a3140;"
+            "selection-background-color:#22304f;padding:3px;}")
+        self.source_box.currentIndexChanged.connect(self._on_source_changed)
+        self.source_box.hide()
         self.status = QLabel("")
         self.status.setStyleSheet("color:#9aa4b6; font-size:12px; background:transparent;")
         self.btn_copy_link = QToolButton()
@@ -1034,6 +1051,7 @@ class PlayerPage(QWidget):
         self.btn_copy_link.clicked.connect(self._copy_link)
         tlay.addWidget(self.btn_back)
         tlay.addWidget(self.badge)
+        tlay.addWidget(self.source_box)
         tlay.addWidget(self.title)
         tlay.addWidget(self.subtitle)
         tlay.addStretch(1)
@@ -1142,7 +1160,9 @@ class PlayerPage(QWidget):
 
     # ------------------------------------------------------------- 播放入口
     def play_series(self, detail: TitleDetail, source_id: str, start: int = 0,
-                    line: int = 0, resume_ms: Optional[int] = None) -> None:
+                    line: int = 0, resume_ms: Optional[int] = None,
+                    variants: Optional[List[CatalogItem]] = None,
+                    manual: bool = True) -> None:
         # 换作品前先把上一部/上一集的进度落盘；随后清掉旧 spec，防止 _load
         # 把“新详情 + 旧媒体”写成一条错误记录。
         self._save_progress(force=True)
@@ -1154,14 +1174,197 @@ class PlayerPage(QWidget):
         self.detail = detail
         self.source_id = source_id
         self.line = line
+        self._auto_switch_done = False
+        if manual:
+            self._auto_tried = set()
+        if variants is not None:
+            self.variants = list(variants)
+        else:
+            self.variants = [CatalogItem(
+                title=detail.title, url=detail.url or detail.page_url, cover=detail.cover,
+                sub=f"{len(detail.all_episodes)} 集", source_id=source_id,
+                source_name=detail.source_name or source_id, kind=detail.kind,
+                extra={"episode_count": str(len(detail.all_episodes))})]
         link = detail.url or detail.page_url
         self.setProperty("copyLink", link)
         self.title.setProperty("copyLink", link)
         self.title.setText(detail.title)
         self.subtitle.setText("")
         self.badge.setText(detail.source_name)
+        self._sync_source_box()
         self.rail.refresh(detail, max(0, start))
         self._load(start)
+        self._load_source_options()
+
+    def _detail_variant(self, detail: TitleDetail, source_id: str = "") -> CatalogItem:
+        count = len(detail.all_episodes)
+        return CatalogItem(
+            title=detail.title, url=detail.url or detail.page_url, cover=detail.cover,
+            sub=f"{len(detail.seasons)} 季 · {count} 集" if len(detail.seasons) > 1 else f"{count} 集",
+            source_id=source_id or detail.source_id or self.source_id,
+            source_name=detail.source_name or source_id or self.source_id,
+            kind=detail.kind, extra={"episode_count": str(count)},
+        )
+
+    def _merge_source_items(self, rows: List[CatalogItem]) -> None:
+        merged: dict[str, CatalogItem] = {}
+        for item in list(self.variants) + list(rows):
+            sid = str(item.source_id or "")
+            if not sid:
+                continue
+            old = merged.get(sid)
+            if old is None or int(item.extra.get("episode_count") or 0) > int(
+                    old.extra.get("episode_count") or 0):
+                merged[sid] = item
+        current = self.source_id
+        items = list(merged.values())
+        items.sort(key=lambda it: (0 if it.source_id == current else 1,
+                                   -int(it.extra.get("episode_count") or 0),
+                                   it.source_name))
+        self.variants = items
+        self._sync_source_box()
+
+    def _sync_source_box(self) -> None:
+        self.source_box.blockSignals(True)
+        self.source_box.clear()
+        for item in self.variants:
+            self.source_box.addItem(item.source_name or item.source_id, item)
+        idx = next((i for i, it in enumerate(self.variants)
+                    if it.source_id == self.source_id), 0)
+        if self.variants:
+            self.source_box.setCurrentIndex(max(0, idx))
+        self.source_box.blockSignals(False)
+        multi = len(self.variants) > 1
+        self.source_box.setVisible(multi)
+        # 有下拉时源名已在下拉里，隐藏重复徽标；单源仍用徽标显示来源
+        self.badge.setVisible(not multi)
+
+    def _load_source_options(self) -> None:
+        """常驻源选择：详情页带来的源先显示，再异步补齐同剧其它源。"""
+        if not self.detail:
+            self.variants = []
+            self._sync_source_box()
+            return
+        self._merge_source_items([self._detail_variant(self.detail)])
+        title = self.detail.title
+        current = self.source_id
+        cached = self._alt_cache.get(title)
+        if cached is not None:
+            self._merge_source_items([self._detail_variant(d) for d in cached])
+            return
+        self._source_gen += 1
+        gen = self._source_gen
+
+        def work():
+            norm = lambda s: "".join(ch for ch in (s or "").lower() if ch.isalnum())
+            want = norm(title)
+            groups = self.catalog.search_all(title, 1, exclude=[current])
+            rows: List[TitleDetail] = []
+            for src, page, err in groups:
+                if err or src.id == current:
+                    continue
+                match = None
+                for sec in getattr(page, "sections", []) or []:
+                    for item in list(getattr(sec, "items", []) or []):
+                        got = norm(getattr(item, "title", ""))
+                        if got and (want == got or want in got or got in want):
+                            match = item
+                            break
+                    if match:
+                        break
+                if not match:
+                    continue
+                try:
+                    other = self.catalog.detail(src.id, match.url)
+                except Exception:  # noqa: BLE001
+                    continue
+                if not other.all_episodes:
+                    continue
+                if not other.source_id:
+                    other.source_id = src.id
+                if not other.source_name:
+                    other.source_name = src.name
+                rows.append(other)
+            rows.sort(key=lambda d: len(d.all_episodes), reverse=True)
+            return rows[:8]
+
+        def ok(rows: object) -> None:
+            if gen != self._source_gen or not self.detail:
+                return
+            data = list(rows) if isinstance(rows, list) else []
+            self._alt_cache[title] = data
+            self._merge_source_items([self._detail_variant(d) for d in data])
+            self._merge_source_items([self._detail_variant(self.detail)])
+
+        def bad(_msg: str) -> None:
+            if gen == self._source_gen and self.detail:
+                self._merge_source_items([self._detail_variant(self.detail)])
+
+        run_async(work, ok, bad)
+
+    def _context(self) -> tuple[int, int]:
+        if not self.detail:
+            return 1, max(1, self.index + 1)
+        flat = 0
+        for si, season in enumerate(self.detail.seasons, 1):
+            for ei, _ep in enumerate(season.episodes, 1):
+                if flat == self.index:
+                    return si, ei
+                flat += 1
+        return 1, max(1, self.index + 1)
+
+    @staticmethod
+    def _index_for_context(detail: TitleDetail, season_no: int, episode_no: int) -> int:
+        flat = 0
+        for si, season in enumerate(detail.seasons, 1):
+            for ei, _ep in enumerate(season.episodes, 1):
+                if si == season_no and ei == episode_no:
+                    return flat
+                flat += 1
+        return 0
+
+    def _on_source_changed(self, idx: int) -> None:
+        item = self.source_box.itemData(idx)
+        if not isinstance(item, CatalogItem) or not self.detail:
+            return
+        if item.source_id == self.source_id or not item.url:
+            return
+        season_no, episode_no = self._context()
+        pos = int(self.player.position() or 0)
+        self.badge.setText(f"切换到 {item.source_name or item.source_id}…")
+        self.status.setText("正在切换片源…")
+        gen = self._source_gen + 1
+        self._source_gen = gen
+
+        def work():
+            return self.catalog.detail(item.source_id, item.url)
+
+        def ok(other: object) -> None:
+            if gen != self._source_gen or not self.detail:
+                return
+            d = other  # type: ignore[assignment]
+            if not getattr(d, "all_episodes", None):
+                bad("该片源没有可播放剧集")
+                return
+            if not getattr(d, "source_id", ""):
+                d.source_id = item.source_id  # type: ignore[attr-defined]
+            if not getattr(d, "source_name", ""):
+                d.source_name = item.source_name  # type: ignore[attr-defined]
+            target = self._index_for_context(d, season_no, episode_no)  # type: ignore[arg-type]
+            self.play_series(d, item.source_id, start=target,  # type: ignore[arg-type]
+                             resume_ms=pos or None, variants=self.variants,
+                             manual=False)
+            self.toast.emit(f"已切到「{getattr(d, 'source_name', '') or item.source_name}」")
+
+        def bad(msg: str) -> None:
+            if gen != self._source_gen:
+                return
+            self.status.setText("")
+            self.badge.setText(self.detail.source_name if self.detail else "")
+            self._sync_source_box()
+            self.toast.emit(f"切换片源失败：{msg}")
+
+        run_async(work, ok, bad)
 
     def play_direct(self, spec: PlaySpec, title: str) -> None:
         self._save_progress(force=True)
@@ -1173,6 +1376,9 @@ class PlayerPage(QWidget):
         self._prefetch_tried.clear()
         self._history_key = ""
         self._pending_seek = 0
+        self.variants = []
+        self._source_gen += 1
+        self._sync_source_box()
         self.rail.refresh(None, 0)
         link = spec.url if spec.url.startswith(("http://", "https://")) else ""
         self.setProperty("copyLink", link)
@@ -1368,6 +1574,25 @@ class PlayerPage(QWidget):
         """只显示一个人话错误卡片；技术详情折叠，并异步列出真实可选源。"""
         if not hasattr(self, "notice"):
             return
+        # 刚开播就失败：同剧还有没试过的源时自动兜底一次，避免用户手动找源
+        try:
+            early = self.player.position() <= 15000
+        except Exception:
+            early = True
+        if early and len(self.variants) > 1:
+            self._auto_tried.add(self.source_id)
+            nxt = next((i for i, it in enumerate(self.variants)
+                        if it.source_id not in self._auto_tried), None)
+            if nxt is not None:
+                target = self.variants[nxt]
+                name = target.source_name or target.source_id
+                self.badge.setVisible(True)
+                self.badge.setText(f"自动换到 {name}…")
+                self.status.setText("当前源播放失败，正在自动换源…")
+                self.toast.emit(f"当前源播放失败，自动换到「{name}」")
+                self._auto_switch_done = True
+                QTimer.singleShot(200, lambda: self._on_source_changed(nxt))
+                return
         info = humanize_error(detail)
         body = "可以重新解析；如果还是不行，换一个可用片源继续看。"
         self.hint.hide()
@@ -1394,7 +1619,8 @@ class PlayerPage(QWidget):
     def _switch_alt_source(self, detail: TitleDetail) -> None:
         start = max(0, min(self.index, len(detail.all_episodes) - 1))
         pos = int(self.player.position() or 0)
-        self.play_series(detail, detail.source_id, start=start, resume_ms=pos or None)
+        self.play_series(detail, detail.source_id, start=start, resume_ms=pos or None,
+                         variants=self.variants)
 
     def _list_alternate_sources(self) -> None:
         """按标题找同剧其它源，列出可点的换源按钮，而不是悄悄失败。"""

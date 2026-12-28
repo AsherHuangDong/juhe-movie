@@ -108,6 +108,10 @@ class Adapter:
     def describe(self) -> Dict[str, str]:
         return {"kind": self.kind, "name": self.source.name, "base": self.source.base}
 
+    def probe_keyword(self, title: str) -> str:
+        """体检搜索探针用的关键词；站点分词特殊时可覆写。"""
+        return (str(title or "").strip() or "剧")[:6]
+
     def contract(self) -> Dict[str, object]:
         """片源能力清单：给体检/片源页/后续插件化用，不参与抓取。"""
         return {

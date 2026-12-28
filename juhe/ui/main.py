@@ -81,9 +81,9 @@ class MainWindow(QMainWindow):
     def __init__(self, settings: Optional[Settings] = None) -> None:
         super().__init__()
         self.settings = settings or Settings()
-        self.catalog = CatalogService(self.settings)
-        self.manager = DownloadManager(self.settings, self.catalog, self)
         self.history = HistoryStore()
+        self.catalog = CatalogService(self.settings, content=self.history.content)
+        self.manager = DownloadManager(self.settings, self.catalog, self)
 
         self.setWindowTitle("聚合影库")
         if os.path.exists(ICON):
@@ -123,6 +123,7 @@ class MainWindow(QMainWindow):
 
         # 发现 → 详情
         self.discover.openItem.connect(self._open_detail)
+        self.discover.openWork.connect(self._open_work)
         self.discover.playLink.connect(self._play_link)
         self.discover.resumeItem.connect(self._resume_from_history)
         self.detail.backRequested.connect(lambda: self._go(self.discover, "discover"))
@@ -180,6 +181,20 @@ class MainWindow(QMainWindow):
             b.setChecked(False)
         self.sidebar.group.setExclusive(True)
 
+    def _open_work(self, item: object) -> None:
+        """发现页作品卡：把已聚合的源一起带到详情页，进去即可选源。"""
+        source_id = str(getattr(item, "source_id", "") or "")
+        url = str(getattr(item, "url", "") or "")
+        if not url:
+            return
+        self._last_detail = (source_id, url)
+        self.detail.open(source_id, url, variants=list(getattr(item, "variants", []) or []))
+        self._go(self.detail, "detail")
+        self.sidebar.group.setExclusive(False)
+        for b in self.sidebar.buttons.values():
+            b.setChecked(False)
+        self.sidebar.group.setExclusive(True)
+
     def _resume_from_history(self, source_id: str, detail_url: str,
                              episode_index: int, position_ms: int) -> None:
         if not detail_url:
@@ -206,8 +221,10 @@ class MainWindow(QMainWindow):
 
         run_async(work, ok, bad)
 
-    def _play_series(self, detail: object, source_id: str, index: int) -> None:
-        self.player.play_series(detail, source_id, index)  # type: ignore[arg-type]
+    def _play_series(self, detail: object, source_id: str, index: int,
+                     variants: object = None) -> None:
+        self.player.play_series(detail, source_id, index,  # type: ignore[arg-type]
+                                variants=list(variants or []))
         self._go(self.player, "player")
 
     def _set_player_fullscreen(self, on: bool) -> None:

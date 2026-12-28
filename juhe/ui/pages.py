@@ -23,7 +23,7 @@ from ..config import DATA_DIR, Settings
 from ..domain import CatalogItem, Episode, TitleDetail
 from ..errors import humanize_error
 from ..history import HistoryEntry, HistoryStore, normalize_title
-from ..health import SourceHealthStore, health_text, health_tip, probe_sources
+from ..health import SourceHealthStore, health_text, health_tip, probe_source, probe_sources
 from ..net import human_size
 from ..version import version_text
 from . import images
@@ -176,6 +176,7 @@ class ContinueCard(QFrame):
 
 class DiscoverPage(QWidget):
     openItem = Signal(str, str)         # source_id, url
+    openWork = Signal(object)           # 聚合后的 CatalogItem（含 variants）
     playLink = Signal(str)              # 直链播放
     resumeItem = Signal(str, str, int, int)  # source_id, detail_url, episode_index, position_ms
     toast = Signal(str)
@@ -195,13 +196,13 @@ class DiscoverPage(QWidget):
         self._discover_cache: "OrderedDict[Tuple[str, int], object]" = OrderedDict()
         self._req_seq = 0
         self._skipped_sources: set[str] = set()
-        self._last_groups: List[Tuple[object, object, str]] = []
+        self._work_flow = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 18, 22, 12)
         root.setSpacing(12)
 
-        head, hlay = _page_header("发现", "多个片源，各一份片单")
+        head, hlay = _page_header("发现", "一部剧一张卡 · 进入详情选播放源")
         self.search = SearchEdit()
         self.search.setFixedWidth(360)
         self.search.searchChanged.connect(self._on_search_changed)
@@ -312,16 +313,17 @@ class DiscoverPage(QWidget):
         kw, sort, pg = self.keyword, self.sort, self.page
 
         def work():
+            skip = sorted(self._skipped_sources)
             if kw:
-                return self.catalog.search_all(kw, pg)
-            return self.catalog.discover_all(sort, pg)
+                return self.catalog.search_works(kw, pg, exclude=skip)
+            return self.catalog.discover_works(sort, pg, exclude=skip)
 
-        def ok(groups: object) -> None:
+        def ok(feed: object) -> None:
             if req != self._req_seq:
                 return
             if not kw:
-                self._remember_discover((sort, pg), groups)
-            self._render(groups)  # type: ignore[arg-type]
+                self._remember_discover((sort, pg), feed)
+            self._render(feed)  # type: ignore[arg-type]
 
         def bad(msg: str) -> None:
             if req != self._req_seq:
@@ -341,6 +343,7 @@ class DiscoverPage(QWidget):
         """片源启用状态变化后丢掉旧缓存。"""
         self._discover_cache.clear()
         self._skipped_sources.clear()
+        self.catalog.invalidate_works()
 
     def _scroll_top(self) -> None:
         bar = self.scroll.verticalScrollBar()
@@ -396,86 +399,82 @@ class DiscoverPage(QWidget):
         if not source_id:
             return
         self._skipped_sources.add(source_id)
+        self.catalog.invalidate_works()
+        self._discover_cache.clear()
         self.toast.emit("本次运行已跳过该片源；搜索、排序或刷新后会重新尝试")
-        self._render(self._last_groups)
+        self.reload(self.page, force=True)
 
-    def _render(self, groups: List[Tuple[object, object, str]]) -> None:
-        self._last_groups = list(groups)
+    def _render(self, feed) -> None:
         self.reload_history()
         self._scroll_top()
         for w in self._groups:
             w.setParent(None)
             w.deleteLater()
         self._groups.clear()
+        self._work_flow = None
 
-        visible = [g for g in groups if str(getattr(g[0], "id", "")) not in self._skipped_sources]
-        pages = 1
-        total = 0
-        errors = 0
-        for src, page, err in visible:
-            pages = max(pages, int(getattr(page, "pages", 1) or 1))
-            total += int(getattr(page, "total_actual", 0) or 0)
-            if err:
-                errors += 1
-            frame = QFrame()
-            frame.setObjectName("Panel")
-            flay = QVBoxLayout(frame)
-            flay.setContentsMargins(14, 12, 14, 14)
-            flay.setSpacing(12)
+        sections = list(getattr(feed, "sections", []) or [])
+        merged: List[CatalogItem] = []
+        seen: set[Tuple[str, str]] = set()
+        for sec in sections:
+            for raw in list(getattr(sec, "items", []) or []):
+                key = (str(getattr(raw, "source_id", "") or ""),
+                       str(getattr(raw, "url", "") or ""))
+                if key in seen:
+                    continue
+                seen.add(key)
+                merged.append(raw)
 
-            sections = list(getattr(page, "sections", []) or [])
-            # 一个片源只展示一份片单：不再按站点内部分区拆成多段标题，
-            # 合并后按 URL 去重，保持和柚子源一样的一列视频流。
-            merged: List[CatalogItem] = []
-            seen: set[tuple[str, str]] = set()
-            for sec in sections:
-                for raw in list(getattr(sec, "items", []) or []):
-                    key = (str(getattr(raw, "source_id", "") or ""),
-                           str(getattr(raw, "url", "") or ""))
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    merged.append(raw)
-            head = SectionHeader(f"{src.name}", "")
-            flay.addWidget(head)
-            if err:
-                flay.addWidget(self._source_error_card(src, err))
-            if not merged and not err:
-                empty = QLabel("没有拿到内容，稍后重试或换排序")
-                empty.setStyleSheet(f"color:{C['text_mute']}; font-size:12px;")
-                flay.addWidget(empty)
+        frame = QFrame()
+        frame.setObjectName("Panel")
+        flay = QVBoxLayout(frame)
+        flay.setContentsMargins(14, 12, 14, 14)
+        flay.setSpacing(12)
 
-            if merged:
-                flow = FlowWidget(h_spacing=12, v_spacing=14)
-                for raw in merged[:MAX_CARDS]:
-                    loader = (lambda u, sid=raw.source_id: self.catalog.cover_bytes(sid, u))
-                    card = PosterCard(raw, cover_bytes=loader)
-                    card.clicked.connect(lambda it: self.openItem.emit(it.source_id, it.url))
-                    flow.add(card)
-                flay.addWidget(flow)
+        source_total = int(getattr(feed, "source_total", 0) or 0)
+        source_ok = int(getattr(feed, "source_ok", 0) or 0)
+        note = str(getattr(feed, "note", "") or "")
+        head_note = note
+        if source_total:
+            head_note = f"{source_ok}/{source_total} 个片源可用 · {note}" if note else f"{source_ok}/{source_total} 个片源可用"
+        head = SectionHeader("全部作品", head_note)
+        flay.addWidget(head)
 
-            self._groups.append(frame)
-            self.body_lay.insertWidget(self.body_lay.count() - 1, frame)
+        for src, err in list(getattr(feed, "errors", []) or []):
+            flay.addWidget(self._source_error_card(src, err))
+        if not merged:
+            empty = QLabel(f"没有找到“{self.keyword}”相关的作品" if self.keyword
+                           else "没有拿到内容，稍后重试或换排序")
+            empty.setStyleSheet(f"color:{C['text_mute']}; font-size:12px;")
+            flay.addWidget(empty)
 
-        if not visible:
-            self.pages = 1
-            self.page_label.setText("第 1 / 1 页 · 0 部")
-            self.btn_prev.setEnabled(False)
-            self.btn_next.setEnabled(False)
-            self.placeholder.setText("本次已跳过所有不可用片源，可在片源页检查后刷新")
-            self.stack.setCurrentWidget(self.placeholder)
-            return
+        if merged:
+            flow = FlowWidget(h_spacing=12, v_spacing=14)
+            for raw in merged[:MAX_CARDS]:
+                loader = (lambda u, sid=raw.source_id: self.catalog.cover_bytes(sid, u))
+                card = PosterCard(raw, cover_bytes=loader)
+                card.clicked.connect(self._open_work)
+                flow.add(card)
+            flay.addWidget(flow)
+            self._work_flow = flow
+            self._fit_work_flow()
 
+        self._groups.append(frame)
+        self.body_lay.insertWidget(self.body_lay.count() - 1, frame)
+        self.body.adjustSize()
+        self.body.updateGeometry()
+
+        pages = max(1, int(getattr(feed, "pages", 1) or 1))
         self.pages = pages
-        self.page_label.setText(f"第 {self.page} / {self.pages} 页 · {total} 部")
+        if getattr(feed, "aggregated", False):
+            self.page_label.setText(f"第 {self.page} 页 · 本页 {len(merged)} 部")
+        else:
+            self.page_label.setText(
+                f"第 {self.page} / {self.pages} 页 · 本页 {len(merged)} 部")
         self.btn_prev.setEnabled(self.page > 1)
         self.btn_next.setEnabled(self.page < self.pages)
 
-        if total <= 0 and self.keyword and errors == 0:
-            self.pages = 1
-            self.page_label.setText("第 1 / 1 页 · 0 部")
-            self.btn_prev.setEnabled(False)
-            self.btn_next.setEnabled(False)
+        if not merged and self.keyword:
             self.placeholder.setText(f"搜索“{self.keyword}”没有结果")
             self.stack.setCurrentWidget(self.placeholder)
             self._scroll_top()
@@ -484,6 +483,32 @@ class DiscoverPage(QWidget):
         self.stack.setCurrentWidget(self.scroll)
         self._scroll_top()
         QTimer.singleShot(0, self._scroll_top)
+
+    def _fit_work_flow(self) -> None:
+        """作品区按列数显式撑满高度，避免只显示第一行。"""
+        flow = getattr(self, "_work_flow", None)
+        if flow is None:
+            return
+        count = flow._flow.count()
+        width = self.scroll.viewport().width()
+        width = width - 56 if width > 200 else 1040
+        cols = max(1, int((width + 12) // 164))
+        rows = max(1, (count + cols - 1) // cols)
+        need = rows * 252 + max(0, rows - 1) * 14 + 4
+        flow.setFixedHeight(need)
+
+    def resizeEvent(self, ev) -> None:  # noqa: N802
+        super().resizeEvent(ev)
+        self._fit_work_flow()
+
+    def _open_work(self, item: CatalogItem) -> None:
+        """作品卡只带一个入口进详情；其余源作为 variants 一并带过去。"""
+        if not getattr(item, "url", ""):
+            return
+        if getattr(item, "variants", None):
+            self.openWork.emit(item)
+        else:
+            self.openItem.emit(item.source_id, item.url)
 
     # ---------------------------------------------------------- 交互
     def _flip(self, delta: int) -> None:
@@ -632,9 +657,85 @@ class SameSourceCard(QFrame):
         super().mouseReleaseEvent(ev)
 
 
+class SourceChoice(QFrame):
+    """详情页播放源选择：一部剧只出现一次，源作为可切换入口。"""
+
+    clicked = Signal(object)
+
+    def __init__(self, item: CatalogItem, current: bool = False, parent=None) -> None:
+        super().__init__(parent)
+        self.item = item
+        self.setObjectName("SameSource")
+        self.setProperty("current", bool(current))
+        self.setFixedHeight(54)
+        self.setMinimumWidth(188)
+        self.setMaximumWidth(280)
+        if item.url:
+            self.setProperty("copyLink", item.url)
+        self.setCursor(Qt.ArrowCursor if current else Qt.PointingHandCursor)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(11, 7, 11, 7)
+        lay.setSpacing(8)
+        info = QVBoxLayout()
+        info.setSpacing(2)
+        name = QLabel(item.source_name or item.source_id or "片源")
+        name.setStyleSheet(f"color:{C['text']}; font-size:12px; font-weight:700; background:transparent;")
+        info.addWidget(name)
+        meta = item.sub or ("当前播放源" if current else "点击切换")
+        sub = QLabel(meta)
+        sub.setStyleSheet(f"color:{C['text_mute']}; font-size:11px; background:transparent;")
+        sub.setToolTip(meta)
+        info.addWidget(sub)
+        lay.addLayout(info, 1)
+        tag = QLabel("当前" if current else "切换 →")
+        tag.setStyleSheet(
+            f"color:{C['accent_hi'] if current else C['text_dim']}; font-size:11px; background:transparent;")
+        lay.addWidget(tag, 0, Qt.AlignTop)
+        self.setToolTip(f"{item.title}\n{item.source_name} · {meta}"
+                        + ("" if current else "\n点击切到该片源，保持当前季/集"))
+        self._labels = (name, sub, tag)
+        self._text_press = None
+        self._text_drag = False
+        self._suppress_click = False
+        for lbl in self._labels:
+            lbl.installEventFilter(self)
+
+    def eventFilter(self, obj, ev) -> bool:  # noqa: N802
+        if obj in getattr(self, "_labels", ()):
+            if ev.type() == QEvent.MouseButtonPress and ev.button() == Qt.LeftButton:
+                self._text_press = ev.position()
+                self._text_drag = False
+                self._suppress_click = False
+            elif ev.type() == QEvent.MouseMove and self._text_press is not None:
+                if (ev.position() - self._text_press).manhattanLength() > 4:
+                    self._text_drag = True
+                    self._suppress_click = True
+            elif ev.type() == QEvent.MouseButtonRelease and ev.button() == Qt.LeftButton:
+                dragged = self._text_drag
+                self._text_press = None
+                self._text_drag = False
+                if dragged:
+                    QTimer.singleShot(0, lambda: setattr(self, "_suppress_click", False))
+                elif not obj.hasSelectedText() and not self.property("current"):
+                    self.clicked.emit(self.item)
+                    return True
+        return super().eventFilter(obj, ev)
+
+    def mouseReleaseEvent(self, ev) -> None:  # noqa: N802
+        if self._suppress_click:
+            self._suppress_click = False
+            return
+        if (not self.property("current") and ev.button() == Qt.LeftButton
+                and self.rect().contains(ev.position().toPoint())):
+            self.clicked.emit(self.item)
+        super().mouseReleaseEvent(ev)
+
+
+
 class DetailPage(QWidget):
     backRequested = Signal()
-    playSeries = Signal(object, str, int)      # TitleDetail, source_id, index
+    playSeries = Signal(object, str, int, object)  # TitleDetail, source_id, index, variants
     downloadEpisodes = Signal(str, object, str)  # source_id, list[Episode], 剧名
     toast = Signal(str)
 
@@ -654,6 +755,7 @@ class DetailPage(QWidget):
         self._same_cache: Dict[int, List[TitleDetail]] = {}
         self._same_gen = 0
         self._prefer: Optional[Tuple[int, int]] = None
+        self.variants: List[CatalogItem] = []
 
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 14, 22, 12)
@@ -687,10 +789,15 @@ class DetailPage(QWidget):
 
     # ---------------------------------------------------------- 加载
     def open(self, source_id: str, url: str,
-             prefer: Optional[Tuple[int, int]] = None) -> None:
+             prefer: Optional[Tuple[int, int]] = None,
+             variants: Optional[List[CatalogItem]] = None) -> None:
         self.source_id = source_id
         self.url = url
         self._prefer = prefer
+        if variants is not None:
+            self.variants = list(variants)
+        else:
+            self.variants = []
         self.setProperty("copyLink", url)
         self.detail = None
         self._load_gen += 1
@@ -735,12 +842,14 @@ class DetailPage(QWidget):
                 self._drop_item(lay.takeAt(0))
             lay.deleteLater()
 
-    def show_detail(self, detail: TitleDetail, source_id: str, url: str = "") -> None:
+    def show_detail(self, detail: TitleDetail, source_id: str, url: str = "",
+                    variants: Optional[List[CatalogItem]] = None) -> None:
         """用已加载的详情直接渲染，避免从继续观看进入时再请求一次。"""
         self._load_gen += 1
         self._prefer = None
         self.source_id = source_id
         self.url = url or detail.url or detail.page_url
+        self.variants = list(variants or [])
         self.loading.hide()
         self._render(detail)
 
@@ -827,7 +936,7 @@ class DetailPage(QWidget):
             self.btn_resume.setFixedHeight(36)
             self.btn_resume.setToolTip(f"{latest.episode_text} · {latest.progress_text}")
             self.btn_resume.clicked.connect(
-                lambda: self.playSeries.emit(detail, self.source_id, resume_index))
+                lambda: self.playSeries.emit(detail, self.source_id, resume_index, self.variants))
             acts.addWidget(self.btn_resume)
         self.btn_play = ghost("播放选中") if has_resume else primary("▶  播放")
         self.btn_play.setFixedHeight(36)
@@ -927,26 +1036,67 @@ class DetailPage(QWidget):
     def _switch_source(self, detail: TitleDetail) -> None:
         season_no, episode_no = self._switch_context()
         self.open(detail.source_id, detail.url or detail.page_url,
-                  prefer=(season_no, episode_no))
+                  prefer=(season_no, episode_no), variants=self.variants)
+
+    @staticmethod
+    def _detail_variant(detail: TitleDetail) -> CatalogItem:
+        count = len(detail.all_episodes)
+        sub = f"{len(detail.seasons)} 季 · {count} 集" if len(detail.seasons) > 1 else f"{count} 集"
+        return CatalogItem(
+            title=detail.title, url=detail.url or detail.page_url, cover=detail.cover,
+            sub=sub, source_id=detail.source_id, source_name=detail.source_name,
+            kind=detail.kind, extra={"episode_count": str(count)},
+        )
+
+    def _merge_variants(self, extra: List[CatalogItem]) -> List[CatalogItem]:
+        merged: Dict[str, CatalogItem] = {}
+        for item in list(self.variants) + list(extra):
+            sid = str(item.source_id or "")
+            if not sid:
+                continue
+            old = merged.get(sid)
+            if old is None or int(item.extra.get("episode_count") or 0) > int(
+                    old.extra.get("episode_count") or 0):
+                merged[sid] = item
+        current = self.detail.source_id or self.source_id
+        rows = list(merged.values())
+        rows.sort(key=lambda it: (0 if it.source_id == current else 1,
+                                  -int(it.extra.get("episode_count") or 0),
+                                  it.source_name))
+        self.variants = rows
+        return rows
+
+    def _switch_variant(self, item: CatalogItem) -> None:
+        if not item.url or item.source_id == (self.detail.source_id if self.detail else ""):
+            return
+        season_no, episode_no = self._switch_context()
+        self.open(item.source_id, item.url, prefer=(season_no, episode_no),
+                  variants=self.variants)
 
     def _render_same_sources(self, detail: TitleDetail) -> None:
         self.same_box = QWidget()
         box = QVBoxLayout(self.same_box)
         box.setContentsMargins(0, 0, 0, 0)
         box.setSpacing(8)
-        self.same_head = SectionHeader("同剧片源", "正在查找其他片源…")
+        self.same_head = SectionHeader("播放源", "正在查找其他片源…")
         box.addWidget(self.same_head)
         self.same_flow = FlowWidget(h_spacing=10, v_spacing=10)
         box.addWidget(self.same_flow)
+        box.addStretch(1)
         self.same_box.hide()
         self.body_lay.addWidget(self.same_box)
+
+        # 发现页已经带过来的源先立即可见，不用等全源搜索。
+        self._merge_variants([self._detail_variant(detail)])
+        self._paint_sources(detail)
 
         content = self.history.content
         work_id = content.bind_detail(detail, self.source_id or detail.source_id)
         key = normalize_title(detail.title)
         cached = self._same_cache.get(work_id)
         if cached is not None:
-            self._paint_same_sources(detail, cached)
+            self._merge_variants([self._detail_variant(d) for d in cached])
+            self._paint_sources(detail)
             return
         self._same_gen += 1
         gen = self._same_gen
@@ -964,9 +1114,11 @@ class DetailPage(QWidget):
             rows: List[TitleDetail] = []
             groups = self.catalog.search_all(title, 1)
             for src, page, _err in groups:
+                if src.id == (self.source_id or detail.source_id):
+                    continue
                 match = None
                 for sec in getattr(page, "sections", []) or []:
-                    for item in getattr(sec, "items", []) or []:
+                    for item in list(getattr(sec, "items", []) or []):
                         if same_title(getattr(item, "title", "")):
                             match = item
                             break
@@ -996,29 +1148,31 @@ class DetailPage(QWidget):
             if content.match_title(self.detail.title) != work_id:
                 return
             self._same_cache[work_id] = list(rows)  # type: ignore[index]
-            self._paint_same_sources(self.detail, list(rows))  # type: ignore[arg-type]
+            self._merge_variants([self._detail_variant(d) for d in rows])  # type: ignore[arg-type]
+            self._paint_sources(self.detail)
 
         def bad(_msg: str) -> None:
             if gen == self._same_gen:
-                self.same_box.hide()
+                self._paint_sources(self.detail) if self.detail else None
 
         run_async(work, ok, bad)
 
-    def _paint_same_sources(self, detail: TitleDetail, rows: List[TitleDetail]) -> None:
+    def _paint_sources(self, detail: TitleDetail) -> None:
         if not hasattr(self, "same_flow"):
             return
         self.same_flow.clear()
-        others = [d for d in rows if d.source_id != self.source_id]
-        if not others:
+        rows = [v for v in self.variants if v.source_id]
+        if len(rows) <= 1:
             self.same_box.hide()
             return
         self.same_box.show()
-        self.same_head.set_text("同剧片源", f"{len(others) + 1} 个片源 · 点击切换")
-        current = SameSourceCard(detail, self.history, current=True)
-        self.same_flow.add(current)
-        for other in others:
-            card = SameSourceCard(other, self.history)
-            card.clicked.connect(self._switch_source)
+        self.same_head.set_text(
+            "播放源", f"{len(rows)} 个片源 · 切换保持当前季/集")
+        for item in rows:
+            current = item.source_id == (detail.source_id or self.source_id)
+            card = SourceChoice(item, current=current)
+            if not current:
+                card.clicked.connect(self._switch_variant)
             self.same_flow.add(card)
 
     def invalidate_same_cache(self) -> None:
@@ -1117,7 +1271,7 @@ class DetailPage(QWidget):
         self._update_sel()
         if self.detail and btn.ep in self.detail.all_episodes:
             self.playSeries.emit(self.detail, self.source_id,
-                                 self.detail.all_episodes.index(btn.ep))
+                                 self.detail.all_episodes.index(btn.ep), self.variants)
 
     def _toggle_all(self, value: bool) -> None:
         for b in self.ep_buttons:
@@ -1139,7 +1293,7 @@ class DetailPage(QWidget):
         sel = self._selected()
         target = sel[0] if sel else self.ep_buttons[0]
         idx = self.detail.all_episodes.index(target.ep) if target.ep in self.detail.all_episodes else 0
-        self.playSeries.emit(self.detail, self.source_id, idx)
+        self.playSeries.emit(self.detail, self.source_id, idx, self.variants)
 
     def _download_selected(self) -> None:
         if not self.detail:
@@ -1791,13 +1945,16 @@ class SourcesPage(QWidget):
             host = urlsplit(url).netloc
             s.base = url.rstrip("/")
             s.name = self.name.text().strip() or host.split(".")[0]
-            s.kind = "youzi" if "youzidj" in host else "generic"
+            from ..sites import kind_for_url
+
+            s.kind = kind_for_url(url)
             s.search_url = self.search_tpl.text().strip()
             self.settings.save_sources(self.sources)
             self.reload()
             self._reset_form()
             self.changed.emit()
-            self.toast.emit(f"已保存 {s.name}")
+            self.toast.emit(f"已保存 {s.name}，开始全链路体检")
+            QTimer.singleShot(300, self._check_health)
             return
         s = self._make_source(url)
         existing = {x.id for x in self.sources}
@@ -1811,7 +1968,8 @@ class SourcesPage(QWidget):
         self.reload()
         self._reset_form()
         self.changed.emit()
-        self.toast.emit(f"已添加 {s.name}")
+        self.toast.emit(f"已添加 {s.name}，开始全链路体检")
+        QTimer.singleShot(300, self._check_health)
 
     def _delete(self) -> None:
         idx = self._selected_index()
@@ -1881,10 +2039,11 @@ class SourcesPage(QWidget):
         from urllib.parse import urlsplit
 
         from ..domain import Source
+        from ..sites import kind_for_url
 
         host = urlsplit(url).netloc
         name = self.name.text().strip() or host.split(".")[0]
-        kind = "youzi" if "youzidj" in host else "generic"
+        kind = kind_for_url(url)
         sid = host.replace(".", "-")[:32]
         tpl = self.search_tpl.text().strip()
         return Source(id=sid, name=name, base=url.rstrip("/"), kind=kind,
@@ -1895,18 +2054,41 @@ class SourcesPage(QWidget):
         if not url.startswith("http"):
             self.toast.emit("先填地址再测试")
             return
-        self.toast.emit("正在探测目录与播放地址…")
+        from urllib.parse import urlsplit
+
+        from ..domain import Source
+        from ..sites import kind_for_url
+
+        host = urlsplit(url).netloc
+        src = Source(
+            id="probe-" + host.replace(".", "-")[:24],
+            name=self.name.text().strip() or host.split(".")[0],
+            base=url.rstrip("/"), kind=kind_for_url(url),
+            search_url=self.search_tpl.text().strip(), enabled=True,
+        )
+        self.btn_test.setEnabled(False)
+        self.btn_test.setText("测试中…")
+        self.toast.emit("正在跑目录 / 封面 / 搜索 / 详情 / 播放 / 下载六项…")
 
         def work():
-            import juhe_discover as disco
-
-            return disco.probe_source(url)
+            return probe_source(src, deep=True)
 
         def ok(res: object) -> None:
-            txt = str(res)
-            self.toast.emit(txt[:140])
+            self.btn_test.setEnabled(True)
+            self.btn_test.setText("测试解析")
+            row = res if isinstance(res, dict) else {}
+            dlg = QMessageBox(self)
+            dlg.setWindowTitle("接入检查")
+            dlg.setIcon(QMessageBox.Information if row.get("ok") else QMessageBox.Warning)
+            dlg.setText(health_text(row))
+            dlg.setInformativeText(
+                "通过后就可以添加；之后搜索/详情/播放/下载都走这条链路。")
+            dlg.setDetailedText(health_tip(row))
+            dlg.exec()
 
         def bad(msg: str) -> None:
+            self.btn_test.setEnabled(True)
+            self.btn_test.setText("测试解析")
             self.toast.emit(f"探测失败：{msg}")
 
         run_async(work, ok, bad)

@@ -99,8 +99,9 @@ class FlowWidget(QWidget):
         return QSize(width, self._flow.heightForWidth(width))
 
     def minimumSizeHint(self) -> QSize:  # noqa: N802
-        # 最低只保留一行卡片的高度，实际内容高度由 heightForWidth 按宽度计算。
-        return QSize(0, self._flow.minimumSize().height())
+        # 按当前可用宽度算完整高度：只报一行会被 QVBoxLayout 裁掉后面的行。
+        width = self._layout_width()
+        return QSize(0, self._flow.heightForWidth(width))
 
     def resizeEvent(self, ev) -> None:  # noqa: N802
         super().resizeEvent(ev)

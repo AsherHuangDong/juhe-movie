@@ -15,6 +15,9 @@ import os
 import threading
 import time
 from typing import Callable, Dict, List, Optional
+from urllib.parse import urljoin
+
+import requests
 
 from .config import HEALTH_FILE
 from .domain import Source
@@ -23,8 +26,10 @@ from .sites import adapter_for
 STAGE_NAMES = {
     "homepage": "首页",
     "search": "搜索接口",
+    "cover": "封面",
     "detail": "详情",
     "resolve": "播放解析",
+    "download": "下载链路",
 }
 
 
@@ -76,6 +81,64 @@ def _run_stage(stages: Dict[str, dict], name: str,
     return row
 
 
+def _looks_like_image(data: bytes) -> bool:
+    if not data or len(data) < 16:
+        return False
+    return (data.startswith(b"\xff\xd8") or data.startswith(b"\x89PNG")
+            or data.startswith(b"GIF8")
+            or (data.startswith(b"RIFF") and data[8:12] == b"WEBP")
+            or data[4:12] in (b"ftypavif", b"ftypavis"))
+
+
+def _probe_media(spec) -> dict:
+    """只取第一条媒体分片的前 64KB，验证“地址可达 + 有真实数据”，不整集下载。"""
+    headers = dict(getattr(spec, "headers", {}) or {})
+    url = str(getattr(spec, "url", "") or "")
+    kind = str(getattr(spec, "kind", "") or "")
+    if not url:
+        raise RuntimeError("播放地址为空")
+    if kind == "hls" or ".m3u8" in url.lower():
+        r = requests.get(url, headers=headers, timeout=30)
+        if r.status_code >= 400:
+            raise RuntimeError(f"播放列表 HTTP {r.status_code}")
+        segment = ""
+        for line in r.text.splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                segment = urljoin(r.url, line)
+                break
+        if not segment:
+            raise RuntimeError("播放列表没有分片")
+        # 主播放列表可能先指向子播放列表；最多再下钻一层。
+        if ".m3u8" in segment.lower():
+            sub = requests.get(segment, headers=headers, timeout=30)
+            if sub.status_code >= 400:
+                raise RuntimeError(f"子播放列表 HTTP {sub.status_code}")
+            for line in sub.text.splitlines():
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    segment = urljoin(sub.url, line)
+                    break
+        rr = requests.get(segment, headers={**headers, "Range": "bytes=0-65535"},
+                          timeout=30, stream=True)
+        if rr.status_code not in (200, 206):
+            raise RuntimeError(f"首个分片 HTTP {rr.status_code}")
+        data = rr.raw.read(65536)
+        rr.close()
+        if len(data) < 1024:
+            raise RuntimeError(f"首个分片只有 {len(data)} 字节")
+        return {"kind": "hls", "bytes": len(data)}
+    rr = requests.get(url, headers={**headers, "Range": "bytes=0-65535"},
+                      timeout=30, stream=True)
+    if rr.status_code not in (200, 206):
+        raise RuntimeError(f"媒体地址 HTTP {rr.status_code}")
+    data = rr.raw.read(65536)
+    rr.close()
+    if len(data) < 1024:
+        raise RuntimeError(f"媒体只有 {len(data)} 字节")
+    return {"kind": "direct", "bytes": len(data)}
+
+
 def probe_source(source: Source, deep: bool = False) -> dict:
     """按首页/搜索/详情/播放解析四项体检；deep=True 时跑播放解析。"""
     started = time.time()
@@ -107,7 +170,7 @@ def probe_source(source: Source, deep: bool = False) -> dict:
     # 直链这类既没有目录也没有搜索的片源，体检没有可跑的分项。
     if not getattr(adapter, "supports_discover", True) and \
             not getattr(adapter, "supports_search", True):
-        for name in ("homepage", "search", "detail", "resolve"):
+        for name in ("homepage", "search", "cover", "detail", "resolve", "download"):
             stages[name] = {"ok": True, "ms": 0, "error": "",
                             "skipped": True, "note": "该片源不提供发现目录"}
         row.update(ok=True, stage="skipped", error="该片源不提供发现目录")
@@ -116,6 +179,7 @@ def probe_source(source: Source, deep: bool = False) -> dict:
 
     first_item = None
     episodes = []
+    play_spec = None
 
     if getattr(adapter, "supports_discover", True):
         def homepage() -> dict:
@@ -133,8 +197,27 @@ def probe_source(source: Source, deep: bool = False) -> dict:
         stages["homepage"] = {"ok": True, "ms": 0, "error": "",
                               "skipped": True, "note": "该片源不提供发现目录"}
 
+    if first_item is not None and getattr(first_item, "cover", ""):
+        def cover() -> dict:
+            data = adapter.fetch_cover(first_item.cover)
+            if not data:
+                raise RuntimeError("封面为空")
+            if not _looks_like_image(data):
+                raise RuntimeError(f"封面不是可解码图片（前 8 字节 {data[:8].hex()}）")
+            return {"bytes": len(data)}
+
+        _run_stage(stages, "cover", cover)
+    else:
+        stages["cover"] = {"ok": True, "ms": 0, "error": "",
+                           "skipped": True, "note": "该源未提供封面地址"}
+
     if getattr(adapter, "supports_search", True):
-        keyword = (getattr(first_item, "title", "") or "剧")[:6] or "剧"
+        title = getattr(first_item, "title", "") or "剧"
+        try:
+            keyword = adapter.probe_keyword(title)
+        except Exception:  # noqa: BLE001
+            keyword = (title or "剧")[:6]
+        keyword = str(keyword or "剧")[:12]
 
         def search() -> dict:
             page = adapter.search(keyword, 1)
@@ -165,14 +248,32 @@ def probe_source(source: Source, deep: bool = False) -> dict:
 
     if deep and episodes:
         def resolve() -> dict:
-            adapter.resolve(episodes[0])
-            return {"episode": 1}
+            nonlocal play_spec
+            play_spec = adapter.resolve(episodes[0])
+            if not getattr(play_spec, "url", ""):
+                raise RuntimeError("解析结果没有播放地址")
+            return {"episode": episodes[0].index, "kind": play_spec.kind}
 
         _run_stage(stages, "resolve", resolve)
+    elif deep:
+        stages["resolve"] = {"ok": True, "ms": 0, "error": "",
+                             "skipped": True, "note": "没有可解析的集"}
     else:
         stages["resolve"] = {"ok": True, "ms": 0, "error": "",
-                             "skipped": True,
-                             "note": "未要求深检" if not deep else "没有可解析的集"}
+                             "skipped": True, "note": "未要求深检"}
+
+    if deep and play_spec is not None:
+        def download() -> dict:
+            return _probe_media(play_spec)
+
+        _run_stage(stages, "download", download)
+    elif deep:
+        reason = "播放解析失败，未验证下载" if episodes else "没有可下载的集"
+        stages["download"] = {"ok": True, "ms": 0, "error": "",
+                              "skipped": True, "note": reason}
+    else:
+        stages["download"] = {"ok": True, "ms": 0, "error": "",
+                              "skipped": True, "note": "未要求深检"}
 
     active = [v for v in stages.values() if not v.get("skipped")]
     failed = [(name, v) for name, v in stages.items()
@@ -255,15 +356,19 @@ def health_tip(row: dict) -> str:
         caps.append("详情")
     if contract.get("resolve"):
         caps.append("播放")
+    stages = row.get("stages") or {}
+    if isinstance(stages.get("cover"), dict) and not stages["cover"].get("skipped"):
+        caps.append("封面")
+    if isinstance(stages.get("download"), dict) and not stages["download"].get("skipped"):
+        caps.append("下载")
     lines = [
         f"状态：{health_text(row)}",
         f"条目：{row.get('items', 0)} · 集数：{row.get('episodes', 0)}",
         f"能力：{'/'.join(caps) or '未知'}",
     ]
-    stages = row.get("stages") or {}
     if stages:
         lines.append("分项：")
-        for name in ("homepage", "search", "detail", "resolve"):
+        for name in ("homepage", "search", "cover", "detail", "resolve", "download"):
             info = stages.get(name)
             if not isinstance(info, dict):
                 continue

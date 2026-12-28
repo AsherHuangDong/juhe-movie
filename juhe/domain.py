@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 
 @dataclass
@@ -32,6 +32,13 @@ class CatalogItem:
     source_name: str = ""
     kind: str = ""
     extra: Dict[str, str] = field(default_factory=dict)
+    # 作品级收敛：同一部剧在发现/搜索里只出一张卡，variants 保存各片源入口。
+    work_id: int = 0
+    variants: List["CatalogItem"] = field(default_factory=list)
+
+    @property
+    def source_count(self) -> int:
+        return len(self.variants) if self.variants else 1
 
 
 @dataclass
@@ -49,6 +56,11 @@ class CatalogPage:
     note: str = ""
     # 站点声明的总条数；None 表示适配器没有提供，只能退回当前页条数。
     total_count: Optional[int] = None
+    # 作品级聚合页的附加信息：一部剧一张卡，同一部剧不再按源重复。
+    aggregated: bool = False
+    source_total: int = 0
+    source_ok: int = 0
+    errors: List[Tuple["Source", str]] = field(default_factory=list)
 
     @property
     def total(self) -> int:
