@@ -16,6 +16,7 @@ from ..domain import PlaySpec
 from ..downloads import DownloadManager
 from ..history import HistoryStore
 from ..net import UA
+from ..version import VERSION
 from .pages import DetailPage, DiscoverPage, DownloadsPage, LibraryPage, SettingsPage, SourcesPage
 from .player import PlayerPage
 from .async_task import run_async
@@ -46,7 +47,7 @@ class Sidebar(QFrame):
         names.setSpacing(0)
         t = QLabel("聚合影库")
         t.setObjectName("Brand")
-        s = QLabel("原生客户端 4.0")
+        s = QLabel(f"原生客户端 {VERSION}")
         s.setObjectName("BrandSub")
         names.addWidget(t)
         names.addWidget(s)

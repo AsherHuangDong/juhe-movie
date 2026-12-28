@@ -92,6 +92,19 @@ class LibraryHealthTest(unittest.TestCase):
             issues = lh.inspect_row(_row(tmp, [_file(p, 2)], 2))["issues"]
             self.assertFalse(any(x["kind"] == "episode_mismatch" for x in issues))
 
+    def test_range_file_does_not_trigger_duration_outlier(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            files = [
+                _file(_make(tmp, "测试剧-1.mp4"), 1),
+                _file(_make(tmp, "测试剧-2.mp4"), 2),
+                _file(_make(tmp, "测试剧-3-10.mp4"), 10),
+            ]
+            def fake(path: str) -> dict:
+                return _probe(duration=600.0 if "3-10" in path else 60.0)
+            lh.probe_file = fake
+            issues = lh.inspect_row(_row(tmp, files, 10))["issues"]
+            self.assertFalse(any(x["kind"] == "duration_outlier" for x in issues))
+
     def test_single_episode_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             p = _make(tmp, "测试剧-1.mp4")

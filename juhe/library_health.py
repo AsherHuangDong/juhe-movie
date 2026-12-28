@@ -285,9 +285,17 @@ def _check_file(issues: List[dict], row: dict, item: dict) -> None:
                f"文件名{span}，片库记录第 {episode} 集", path, episode)
 
 
+def _is_range_file(name: str) -> bool:
+    meta = parse_filename(name)
+    first = int(meta.get("episode") or 0)
+    last = int(meta.get("end") or 0)
+    return bool(first and last and first != last)
+
+
 def _duration_outliers(issues: List[dict], row: dict, items: List[dict]) -> None:
     rows = [x for x in items
             if x.get("role") != "merged"
+            and not _is_range_file(x.get("name") or "")
             and x["probe"].get("ok")
             and _float(x["probe"].get("duration")) > 0
             and int(x.get("episode") or 0) > 0]
