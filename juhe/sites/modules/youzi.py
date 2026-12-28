@@ -237,10 +237,12 @@ class YouziAdapter(Adapter):
                           referer=BASE + "/dramas/")
         info = api._paging(frag)
         items = [self._item(x) for x in api.parse_cards(frag)]
+        total = info.get("total")
         return CatalogPage(
             sections=[Section(self.source.name, items, "站内目录")],
             pages=max(1, int(info.get("pages") or page)),
             page=page, note="",
+            total_count=int(total) if total is not None else None,
         )
 
     def search(self, keyword: str, page: int = 1) -> CatalogPage:
@@ -248,14 +250,16 @@ class YouziAdapter(Adapter):
 
         keyword = (keyword or "").strip()
         if not keyword:
-            return CatalogPage(sections=[], pages=1, page=page)
+            return CatalogPage(sections=[], pages=1, page=page, total_count=0)
         frag = self._text(f"{BASE}/api/catalogue/search?q={requests.utils.quote(keyword)}&page={page}",
                           referer=BASE + "/search/")
         info = api._paging(frag)
         items = [self._item(x) for x in api.parse_cards(frag)]
+        total = info.get("total")
         return CatalogPage(
             sections=[Section(f"搜索“{keyword}”", items, "站内搜索")],
             pages=max(1, int(info.get("pages") or page)), page=page,
+            total_count=int(total) if total is not None else None,
         )
 
     def detail(self, url: str) -> TitleDetail:

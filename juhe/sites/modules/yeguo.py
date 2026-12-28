@@ -182,14 +182,16 @@ class YeguoAdapter(Adapter):
             total = int(data.get("total") or 0)
             pages = max(1, math.ceil(total / 24)) if total else page
             note = f"共 {total} 部" if total else ""
-            return CatalogPage(sections=[Section("全部短剧", items, note)], pages=pages, page=page, note=note)
+            return CatalogPage(sections=[Section("全部短剧", items, note)], pages=pages,
+                               page=page, note=note, total_count=total)
 
         if sort == "hot":
             data = _data("/api/search/home", {})
             top = data.get("daily_top") or []
             hot = data.get("hot_recommends") or []
             items = [_item(x, self.source.id, self.source.name) for x in (top + hot)]
-            return CatalogPage(sections=[Section("今日热榜", items, "")], pages=1, page=1, note="今日热榜")
+            return CatalogPage(sections=[Section("今日热榜", items, "")], pages=1,
+                               page=1, note="今日热榜", total_count=len(items))
 
         data = _data("/api/home/homePage", {})
         sections: List[Section] = []
@@ -197,6 +199,7 @@ class YeguoAdapter(Adapter):
         if top:
             sections.append(Section("今日推荐", [_item(x, self.source.id, self.source.name) for x in top], ""))
         pages = 1
+        declared_total = len(top)
         modules = ((data.get("modules") or {}).get("list") or [])
         # 第一页用首页自带条目，翻页走 recommendList，保证各分区页码同步
         for mod in modules:
@@ -217,8 +220,10 @@ class YeguoAdapter(Adapter):
             note = f"{total} 部 · 第 {page} 页" if total else ""
             sections.append(Section(title, items, note))
             if total:
+                declared_total += total
                 pages = max(pages, math.ceil(total / 12))
-        return CatalogPage(sections=sections, pages=max(1, pages), page=page)
+        return CatalogPage(sections=sections, pages=max(1, pages), page=page,
+                           total_count=declared_total)
 
     def search(self, keyword: str, page: int = 1) -> CatalogPage:
         data = _data("/api/search/result", {"keyword": keyword, "page": page})
@@ -227,7 +232,7 @@ class YeguoAdapter(Adapter):
         pages = max(1, math.ceil(total / 10)) if total else page
         return CatalogPage(
             sections=[Section(f"搜索“{keyword}”", items, f"共 {total} 部" if total else "")],
-            pages=pages, page=page,
+            pages=pages, page=page, total_count=total,
         )
 
     def detail(self, url: str) -> TitleDetail:

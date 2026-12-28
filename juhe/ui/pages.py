@@ -21,6 +21,7 @@ from .. import library as lib
 from .. import library_health as lib_health
 from ..config import DATA_DIR, Settings
 from ..domain import CatalogItem, Episode, TitleDetail
+from ..errors import humanize_error
 from ..history import HistoryEntry, HistoryStore, normalize_title
 from ..health import SourceHealthStore, health_text, health_tip, probe_sources
 from ..net import human_size
@@ -193,6 +194,8 @@ class DiscoverPage(QWidget):
         self._continue_rows: List[QWidget] = []
         self._discover_cache: "OrderedDict[Tuple[str, int], object]" = OrderedDict()
         self._req_seq = 0
+        self._skipped_sources: set[str] = set()
+        self._last_groups: List[Tuple[object, object, str]] = []
 
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 18, 22, 12)
@@ -301,7 +304,8 @@ class DiscoverPage(QWidget):
                 return
 
         self.stack.setCurrentWidget(self.placeholder)
-        self.placeholder.setText("正在加载…")
+        self.placeholder.setText("正在搜索…" if self.keyword else "正在加载…")
+        self.page_label.setText("正在加载…")
         self.btn_prev.setEnabled(False)
         self.btn_next.setEnabled(False)
 
@@ -336,12 +340,67 @@ class DiscoverPage(QWidget):
     def invalidate_cache(self) -> None:
         """片源启用状态变化后丢掉旧缓存。"""
         self._discover_cache.clear()
+        self._skipped_sources.clear()
 
     def _scroll_top(self) -> None:
         bar = self.scroll.verticalScrollBar()
         bar.setValue(bar.minimum())
 
+    def _source_error_card(self, src: object, err: str) -> QWidget:
+        """把技术异常收进可折叠详情，第一行只给人话和可执行按钮。"""
+        info = humanize_error(err)
+        panel = QFrame()
+        panel.setObjectName("SourceError")
+        panel.setStyleSheet(
+            "QFrame#SourceError{background:rgba(245,158,11,0.08);"
+            "border:1px solid rgba(245,158,11,0.32);border-radius:8px;}")
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(7)
+        title = QLabel(f"{getattr(src, 'name', '片源')} · {info.title}")
+        title.setStyleSheet(f"color:{C['warn']}; font-size:13px; font-weight:600;")
+        title.setWordWrap(True)
+        hint = QLabel(info.hint)
+        hint.setStyleSheet(f"color:{C['text_mute']}; font-size:12px;")
+        hint.setWordWrap(True)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        btn_retry = ghost("重试")
+        btn_retry.clicked.connect(lambda: self.reload(self.page, force=True))
+        btn_skip = ghost("跳过该源")
+        btn_skip.clicked.connect(lambda: self._skip_source(str(getattr(src, "id", ""))))
+        btn_detail = ghost("详情")
+        btn_detail.setCheckable(True)
+        row.addWidget(btn_retry)
+        row.addWidget(btn_skip)
+        row.addWidget(btn_detail)
+        row.addStretch(1)
+        detail = QLabel(info.detail or "没有更多信息")
+        detail.setWordWrap(True)
+        detail.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        detail.setStyleSheet(f"color:{C['text_dim']}; font-size:11px;")
+        detail.hide()
+
+        def toggle_detail(checked: bool) -> None:
+            detail.setVisible(bool(checked))
+            btn_detail.setText("收起详情" if checked else "详情")
+
+        btn_detail.toggled.connect(toggle_detail)
+        lay.addWidget(title)
+        lay.addWidget(hint)
+        lay.addLayout(row)
+        lay.addWidget(detail)
+        return panel
+
+    def _skip_source(self, source_id: str) -> None:
+        if not source_id:
+            return
+        self._skipped_sources.add(source_id)
+        self.toast.emit("本次运行已跳过该片源；搜索、排序或刷新后会重新尝试")
+        self._render(self._last_groups)
+
     def _render(self, groups: List[Tuple[object, object, str]]) -> None:
+        self._last_groups = list(groups)
         self.reload_history()
         self._scroll_top()
         for w in self._groups:
@@ -349,12 +408,13 @@ class DiscoverPage(QWidget):
             w.deleteLater()
         self._groups.clear()
 
+        visible = [g for g in groups if str(getattr(g[0], "id", "")) not in self._skipped_sources]
         pages = 1
         total = 0
         errors = 0
-        for src, page, err in groups:
+        for src, page, err in visible:
             pages = max(pages, int(getattr(page, "pages", 1) or 1))
-            total += int(getattr(page, "total", 0) or 0)
+            total += int(getattr(page, "total_actual", 0) or 0)
             if err:
                 errors += 1
             frame = QFrame()
@@ -379,9 +439,7 @@ class DiscoverPage(QWidget):
             head = SectionHeader(f"{src.name}", "")
             flay.addWidget(head)
             if err:
-                err_label = QLabel(f"片源不可用：{err}")
-                err_label.setStyleSheet(f"color:{C['warn']}; font-size:12px;")
-                flay.addWidget(err_label)
+                flay.addWidget(self._source_error_card(src, err))
             if not merged and not err:
                 empty = QLabel("没有拿到内容，稍后重试或换排序")
                 empty.setStyleSheet(f"color:{C['text_mute']}; font-size:12px;")
@@ -398,6 +456,15 @@ class DiscoverPage(QWidget):
 
             self._groups.append(frame)
             self.body_lay.insertWidget(self.body_lay.count() - 1, frame)
+
+        if not visible:
+            self.pages = 1
+            self.page_label.setText("第 1 / 1 页 · 0 部")
+            self.btn_prev.setEnabled(False)
+            self.btn_next.setEnabled(False)
+            self.placeholder.setText("本次已跳过所有不可用片源，可在片源页检查后刷新")
+            self.stack.setCurrentWidget(self.placeholder)
+            return
 
         self.pages = pages
         self.page_label.setText(f"第 {self.page} / {self.pages} 页 · {total} 部")
@@ -427,6 +494,7 @@ class DiscoverPage(QWidget):
     def _on_sort(self, btn: QPushButton) -> None:
         self.sort = str(btn.property("sortKey") or "updated")
         self.page = 1
+        self._skipped_sources.clear()
         self.reload(1)
 
     def _on_search_changed(self, text: str) -> None:
@@ -436,6 +504,7 @@ class DiscoverPage(QWidget):
             return
         self.page = 1
         self.keyword = text
+        self._skipped_sources.clear()
         self.reload(1, text)
 
     def _ask_link(self) -> None:
@@ -1257,7 +1326,7 @@ class LibraryPage(QWidget):
         self.search.searchChanged.connect(lambda _=None: self._apply_filter())
         tools.addWidget(self.search)
         self.filter = QComboBox()
-        self.filter.addItems(["全部", "落后源", "已最新", "仅本地"])
+        self.filter.addItems(["全部", "落后源", "本地领先", "已最新", "仅本地"])
         self.filter.currentIndexChanged.connect(lambda _=None: self._apply_filter())
         tools.addWidget(self.filter)
         self.btn_play = primary("播放")
@@ -1289,6 +1358,7 @@ class LibraryPage(QWidget):
         for i, wdt in ((1, 62), (2, 78), (3, 70), (4, 145), (5, 130), (6, 152), (7, 86)):
             self.table.setColumnWidth(i, wdt)
         self.table.doubleClicked.connect(self._play_selected)
+        self.table.cellClicked.connect(self._on_cell_clicked)
         root.addWidget(self.table, 1)
         self.reload()
 
@@ -1334,6 +1404,27 @@ class LibraryPage(QWidget):
         if row:
             PassportDialog(row, self).exec()
 
+    def _local_aligned(self, row: dict, upto: int) -> bool:
+        """本地 1..upto 是否连续；合并成片按整季处理。"""
+        if upto <= 0:
+            return False
+        covered: set[int] = set()
+        for f in row.get("files") or []:
+            ep = int(f.get("episode") or 0)
+            if ep <= 0:
+                continue
+            if f.get("role") == "merged":
+                covered.update(range(1, ep + 1))
+                continue
+            meta = lib.parse_filename(str(f.get("name") or ""))
+            start = int(meta.get("episode") or ep)
+            end = int(meta.get("end") or ep)
+            if start > 0 and end >= start:
+                covered.update(range(start, end + 1))
+            else:
+                covered.add(ep)
+        return all(i in covered for i in range(1, upto + 1))
+
     def _status(self, row: dict) -> Tuple[str, str]:
         local = int(row.get("latest_local") or 0)
         source = int(row.get("latest_source") or 0)
@@ -1341,11 +1432,24 @@ class LibraryPage(QWidget):
             return "无文件", C["text_dim"]
         if not row.get("enabled", True):
             return "已停用", C["text_dim"]
+        if source and local > source:
+            return f"本地领先 {local - source} 集", C["warn"]
         if source and local < source:
             return f"落后 {source - local} 集", C["err"]
-        if source and local >= source:
-            return "已最新", C["accent_hi"]
+        if source and local == source:
+            if self._local_aligned(row, local):
+                return "已最新", C["accent_hi"]
+            return "缺集", C["warn"]
         return "仅本地", C["text_mute"]
+
+    def _on_cell_clicked(self, index) -> None:
+        """点状态列里的「本地领先」直接播放本地最新一集。"""
+        if index.column() != 7 or not 0 <= index.row() < len(self.view):
+            return
+        row = self.view[index.row()]
+        status, _ = self._status(row)
+        if status.startswith("本地领先"):
+            self._play_latest()
 
     def _apply_filter(self) -> None:
         q = self.search.text().strip().lower()
@@ -1357,6 +1461,8 @@ class LibraryPage(QWidget):
                 continue
             status, _ = self._status(row)
             if mode == "落后源" and not status.startswith("落后"):
+                continue
+            if mode == "本地领先" and not status.startswith("本地领先"):
                 continue
             if mode == "已最新" and status != "已最新":
                 continue
@@ -1390,6 +1496,10 @@ class LibraryPage(QWidget):
             status, color = self._status(row)
             st = QTableWidgetItem(status)
             st.setForeground(QColor(color))
+            if status.startswith("本地领先"):
+                st.setToolTip("本地集数比片源最新还多；点击状态列播放本地最新一集。")
+            elif status == "已最新":
+                st.setToolTip("本地 1..N 连续，且源最新不少于本地。")
             self.table.setItem(r, 7, st)
         total = sum(float(r.get("size") or 0) for r in self.view)
         self.count.setText(f"{len(self.view)} 部 · {human_size(total)}")
@@ -1616,7 +1726,13 @@ class SourcesPage(QWidget):
             info = self.health_rows.get(s.id) or {}
             hitem = QTableWidgetItem(health_text(info))
             hitem.setToolTip(health_tip(info))
-            hitem.setForeground(QColor(C["accent_hi"] if info.get("ok") else C["text_mute"]))
+            if info.get("ok"):
+                color = C["accent_hi"]
+            elif info.get("partial"):
+                color = C["warn"]
+            else:
+                color = C["err"] if info else C["text_mute"]
+            hitem.setForeground(QColor(color))
             self.table.setItem(row, 4, hitem)
             self.table.setItem(row, 5, QTableWidgetItem(
                 self.settings.source_note(s.id) or ("内置" if s.id in ("youzi", "yeguo") else "")))
@@ -1732,9 +1848,12 @@ class SourcesPage(QWidget):
             self.reload()
             ok = sum(1 for r in data.values()
                      if isinstance(r, dict) and r.get("ok") and r.get("stage") != "skipped")
+            partial = sum(1 for r in data.values()
+                          if isinstance(r, dict) and r.get("partial"))
             skipped = sum(1 for r in data.values()
                           if isinstance(r, dict) and r.get("stage") == "skipped")
-            tail = f"，{skipped} 个跳过" if skipped else ""
+            tail = f"，{partial} 个部分不可用" if partial else ""
+            tail += f"，{skipped} 个跳过" if skipped else ""
             self.toast.emit(f"体检完成：{ok} 个正常{tail}")
 
         def bad(msg: str) -> None:
@@ -1743,7 +1862,7 @@ class SourcesPage(QWidget):
             self.btn_check.setText("体检片源")
             self.toast.emit(f"体检失败：{msg}")
 
-        run_async(lambda: probe_sources(sources), done, bad)
+        run_async(lambda: probe_sources(sources, deep=True), done, bad)
 
     def _refresh(self) -> None:
         # 清空发现页内存缓存并重新抓取当前所有片源；封面缓存由发现页重抓时覆盖。

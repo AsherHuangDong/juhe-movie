@@ -1,8 +1,10 @@
-"""片源契约与体检。
+"""片源契约与分项体检。
 
-契约回答“这个片源支持什么”，体检回答“现在还能不能用”。两者分开：
-- 契约来自适配器类，不发网络请求；
-- 体检跑 discover + detail，结果落 `juhe_source_health.json`，供片源页和排障用。
+契约回答“这个片源支持什么”，体检回答“现在还能不能用”。体检按
+首页目录 / 搜索接口 / 详情 / 播放解析 四项分别记录结果：
+- 任一项失败，整体不再是“正常”，而是“部分不可用”或“异常”；
+- 每项的耗时、条目数、错误都写进 `stages`，片源页 tooltip 直接展示；
+- 单项失败不影响其它项继续测试，方便判断是站点改版还是临时网络问题。
 """
 
 from __future__ import annotations
@@ -12,11 +14,18 @@ import json
 import os
 import threading
 import time
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from .config import HEALTH_FILE
 from .domain import Source
 from .sites import adapter_for
+
+STAGE_NAMES = {
+    "homepage": "首页",
+    "search": "搜索接口",
+    "detail": "详情",
+    "resolve": "播放解析",
+}
 
 
 class SourceHealthStore:
@@ -51,53 +60,142 @@ class SourceHealthStore:
             os.replace(tmp, self.path)
 
 
+def _run_stage(stages: Dict[str, dict], name: str,
+               fn: Callable[[], dict]) -> dict:
+    """执行一个体检阶段并记录耗时；异常写进本阶段，不向上抛。"""
+    started = time.time()
+    row: Dict[str, object] = {"ok": False, "ms": 0, "error": ""}
+    try:
+        row.update(fn() or {})
+        row["ok"] = True
+    except Exception as exc:  # noqa: BLE001
+        row["ok"] = False
+        row["error"] = f"{type(exc).__name__}: {exc}"[:300]
+    row["ms"] = int((time.time() - started) * 1000)
+    stages[name] = row
+    return row
+
+
 def probe_source(source: Source, deep: bool = False) -> dict:
-    """跑一次目录 + 详情；deep=True 时再解析首集播放地址。"""
+    """按首页/搜索/详情/播放解析四项体检；deep=True 时跑播放解析。"""
     started = time.time()
     adapter = adapter_for(source)
+    stages: Dict[str, dict] = {}
     row: Dict[str, object] = {
         "source_id": source.id,
         "name": source.name,
         "ok": False,
+        "partial": False,
         "checked_at": started,
         "latency_ms": 0,
         "stage": "contract",
         "error": "",
         "items": 0,
         "episodes": 0,
+        "stages": stages,
         "contract": {},
     }
+
     try:
         row["contract"] = adapter.contract()
-        if not getattr(adapter, "supports_discover", True):
-            row.update(ok=True, stage="skipped", error="该片源不提供发现目录")
-            return row
-        row["stage"] = "discover"
-        page = adapter.discover("updated", 1)
-        items = [item for sec in (page.sections or []) for item in (sec.items or [])]
-        row["items"] = len(items)
-        if not items:
-            raise RuntimeError("目录为空")
-        row["stage"] = "detail"
-        detail = adapter.detail(items[0].url)
-        episodes = detail.all_episodes
-        row["episodes"] = len(episodes)
-        if not episodes:
-            raise RuntimeError("详情没有选集")
-        if deep and episodes:
-            row["stage"] = "resolve"
-            adapter.resolve(episodes[0])
-        row.update(ok=True, stage="ok", error="")
     except Exception as exc:  # noqa: BLE001
-        row["error"] = f"{type(exc).__name__}: {exc}"[:240]
-    finally:
+        _run_stage(stages, "homepage", lambda: (_ for _ in ()).throw(exc))
+        row.update(stage="contract", error=f"{type(exc).__name__}: {exc}"[:300])
         row["latency_ms"] = int((time.time() - started) * 1000)
+        return row
+
+    # 直链这类既没有目录也没有搜索的片源，体检没有可跑的分项。
+    if not getattr(adapter, "supports_discover", True) and \
+            not getattr(adapter, "supports_search", True):
+        for name in ("homepage", "search", "detail", "resolve"):
+            stages[name] = {"ok": True, "ms": 0, "error": "",
+                            "skipped": True, "note": "该片源不提供发现目录"}
+        row.update(ok=True, stage="skipped", error="该片源不提供发现目录")
+        row["latency_ms"] = int((time.time() - started) * 1000)
+        return row
+
+    first_item = None
+    episodes = []
+
+    if getattr(adapter, "supports_discover", True):
+        def homepage() -> dict:
+            page = adapter.discover("updated", 1)
+            items = [item for sec in (page.sections or []) for item in (sec.items or [])]
+            nonlocal first_item
+            first_item = items[0] if items else None
+            row["items"] = len(items)
+            if not items:
+                raise RuntimeError("目录为空")
+            return {"items": len(items)}
+
+        _run_stage(stages, "homepage", homepage)
+    else:
+        stages["homepage"] = {"ok": True, "ms": 0, "error": "",
+                              "skipped": True, "note": "该片源不提供发现目录"}
+
+    if getattr(adapter, "supports_search", True):
+        keyword = (getattr(first_item, "title", "") or "剧")[:6] or "剧"
+
+        def search() -> dict:
+            page = adapter.search(keyword, 1)
+            count = sum(len(sec.items or []) for sec in (page.sections or []))
+            return {"items": count, "keyword": keyword}
+
+        _run_stage(stages, "search", search)
+    else:
+        stages["search"] = {"ok": True, "ms": 0, "error": "",
+                            "skipped": True, "note": "该片源不提供搜索"}
+
+    if first_item is not None:
+        def detail() -> dict:
+            detail_obj = adapter.detail(first_item.url)
+            eps = detail_obj.all_episodes
+            nonlocal episodes
+            episodes = eps
+            row["episodes"] = len(eps)
+            if not eps:
+                raise RuntimeError("详情没有选集")
+            return {"episodes": len(eps)}
+
+        _run_stage(stages, "detail", detail)
+    else:
+        stages["detail"] = {"ok": True, "ms": 0, "error": "",
+                            "skipped": True,
+                            "note": "没有目录条目可查详情"}
+
+    if deep and episodes:
+        def resolve() -> dict:
+            adapter.resolve(episodes[0])
+            return {"episode": 1}
+
+        _run_stage(stages, "resolve", resolve)
+    else:
+        stages["resolve"] = {"ok": True, "ms": 0, "error": "",
+                             "skipped": True,
+                             "note": "未要求深检" if not deep else "没有可解析的集"}
+
+    active = [v for v in stages.values() if not v.get("skipped")]
+    failed = [(name, v) for name, v in stages.items()
+              if not v.get("skipped") and not v.get("ok")]
+    passed = [name for name, v in stages.items()
+              if not v.get("skipped") and v.get("ok")]
+    row["ok"] = not failed
+    row["partial"] = bool(failed and passed)
+    if failed:
+        row["stage"] = failed[0][0]
+        row["error"] = "；".join(
+            f"{STAGE_NAMES.get(name, name)}：{str(v.get('error') or '失败')[:180]}"
+            for name, v in failed)
+    else:
+        row["stage"] = "ok" if active else "skipped"
+        row["error"] = ""
+    row["latency_ms"] = int((time.time() - started) * 1000)
     return row
 
 
 def probe_sources(sources: List[Source], deep: bool = False,
                   max_workers: int = 2) -> Dict[str, dict]:
-    """并行体检多个片源；单个源失败不影响其他源。"""
+    """并行体检多个片源；单个源失败不影响其他片源。"""
     rows: Dict[str, dict] = {}
     if not sources:
         return rows
@@ -105,26 +203,43 @@ def probe_sources(sources: List[Source], deep: bool = False,
         futures = {pool.submit(probe_source, src, deep): src for src in sources}
         for fut, src in futures.items():
             try:
-                rows[src.id] = fut.result(timeout=90)
+                rows[src.id] = fut.result(timeout=120)
             except Exception as exc:  # noqa: BLE001
                 rows[src.id] = {
                     "source_id": src.id, "name": src.name, "ok": False,
-                    "checked_at": time.time(), "latency_ms": 0, "stage": "probe",
-                    "error": f"{type(exc).__name__}: {exc}"[:240],
-                    "items": 0, "episodes": 0, "contract": {},
+                    "partial": False, "checked_at": time.time(), "latency_ms": 0,
+                    "stage": "probe",
+                    "error": f"{type(exc).__name__}: {exc}"[:300],
+                    "items": 0, "episodes": 0, "stages": {}, "contract": {},
                 }
     return rows
+
+
+def _failed_stage_names(row: dict) -> List[str]:
+    stages = row.get("stages") or {}
+    names = []
+    for name, info in stages.items():
+        if isinstance(info, dict) and not info.get("skipped") and not info.get("ok"):
+            names.append(STAGE_NAMES.get(name, name))
+    return names
 
 
 def health_text(row: dict) -> str:
     if not row:
         return "未体检"
     if str(row.get("stage") or "") == "skipped":
-        return "跳过"
+        stages = row.get("stages") or {}
+        if not stages or all(v.get("skipped") for v in stages.values() if isinstance(v, dict)):
+            return "跳过"
+    failed = _failed_stage_names(row)
     if row.get("ok"):
         return f"正常 · {int(row.get('latency_ms') or 0)}ms"
+    if failed:
+        if row.get("partial"):
+            return "部分不可用 · " + "/".join(failed)
+        return "异常 · " + "/".join(failed)
     stage = str(row.get("stage") or "")
-    return f"异常 · {stage}" if stage else "异常"
+    return f"异常 · {STAGE_NAMES.get(stage, stage)}" if stage else "异常"
 
 
 def health_tip(row: dict) -> str:
@@ -145,6 +260,26 @@ def health_tip(row: dict) -> str:
         f"条目：{row.get('items', 0)} · 集数：{row.get('episodes', 0)}",
         f"能力：{'/'.join(caps) or '未知'}",
     ]
+    stages = row.get("stages") or {}
+    if stages:
+        lines.append("分项：")
+        for name in ("homepage", "search", "detail", "resolve"):
+            info = stages.get(name)
+            if not isinstance(info, dict):
+                continue
+            label = STAGE_NAMES.get(name, name)
+            if info.get("skipped"):
+                note = info.get("note") or "跳过"
+                lines.append(f"- {label}：跳过（{note}）")
+            elif info.get("ok"):
+                bits = [f"{int(info.get('ms') or 0)}ms"]
+                if info.get("items") is not None:
+                    bits.append(f"{info.get('items')} 条")
+                if info.get("episodes") is not None:
+                    bits.append(f"{info.get('episodes')} 集")
+                lines.append(f"- {label}：正常（{'，'.join(bits)}）")
+            else:
+                lines.append(f"- {label}：失败（{str(info.get('error') or '')[:160]}）")
     if contract.get("session_hint"):
         lines.append(f"会话：{contract['session_hint']}")
     if row.get("error"):

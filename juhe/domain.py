@@ -47,10 +47,19 @@ class CatalogPage:
     pages: int = 1
     page: int = 1
     note: str = ""
+    # 站点声明的总条数；None 表示适配器没有提供，只能退回当前页条数。
+    total_count: Optional[int] = None
 
     @property
     def total(self) -> int:
         return sum(len(s.items) for s in self.sections)
+
+    @property
+    def total_actual(self) -> int:
+        """用于界面展示的真实总数；没有站点总数时退回当前页条数。"""
+        if self.total_count is None:
+            return self.total
+        return max(0, int(self.total_count))
 
 
 @dataclass

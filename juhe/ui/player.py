@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
@@ -21,8 +22,10 @@ from PySide6.QtWidgets import (QAbstractButton, QApplication, QFrame, QGridLayou
                                QHBoxLayout, QLabel, QMenu, QPushButton, QScrollArea,
                                QSizePolicy, QSlider, QToolButton, QVBoxLayout, QWidget)
 
+from ..config import PLAYBACK_FILE
 from ..domain import Episode, PlaySpec, TitleDetail
-from ..history import HistoryStore, format_clock
+from ..errors import humanize_error
+from ..history import HistoryStore, format_clock, normalize_title
 from ..net import StreamServer
 from ..playback import ResolveCache
 from .async_task import run_async
@@ -31,6 +34,40 @@ from .widgets import link_icon
 
 SPEEDS = [("0.5x", 0.5), ("0.75x", 0.75), ("1.0x", 1.0), ("1.25x", 1.25),
           ("1.5x", 1.5), ("2.0x", 2.0)]
+
+
+def _load_playback_prefs() -> dict:
+    try:
+        with open(PLAYBACK_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _save_playback_pref(title: str, source_id: str) -> None:
+    """记住每个作品上次成功出首帧的片源，下次播放失败时优先列它。"""
+    key = normalize_title(title)
+    if not key or not source_id:
+        return
+    data = _load_playback_prefs()
+    works = data.get("works")
+    if not isinstance(works, dict):
+        works = {}
+    works[key] = str(source_id)
+    data["works"] = works
+    try:
+        tmp = PLAYBACK_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, PLAYBACK_FILE)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _last_good_source(title: str) -> str:
+    works = _load_playback_prefs().get("works") or {}
+    return str(works.get(normalize_title(title)) or "")
 
 
 def episode_caption(title: str, ep: Episode) -> str:
@@ -821,6 +858,97 @@ class EpisodeRail(QFrame):
             b.setChecked(i == index)
 
 
+class PlayerNotice(QFrame):
+    """播放/解析失败时唯一的人话卡片；技术原文默认折叠。"""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setObjectName("PlayerNotice")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setMaximumWidth(620)
+        self.setStyleSheet(
+            "QFrame#PlayerNotice{background:rgba(18,22,30,0.95);"
+            "border:1px solid rgba(255,255,255,0.16);border-radius:12px;}"
+            "QFrame#PlayerNotice QLabel{background:transparent;}"
+            "QLabel#NoticeTitle{color:#f2f5fb;font-size:14px;font-weight:600;}"
+            "QLabel#NoticeBody{color:#aeb9cc;font-size:12px;}"
+            "QLabel#NoticeDetail{color:#7e899c;font-size:11px;}")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 14, 18, 14)
+        lay.setSpacing(9)
+        self.title = QLabel("", self)
+        self.title.setObjectName("NoticeTitle")
+        self.title.setWordWrap(True)
+        self.body = QLabel("", self)
+        self.body.setObjectName("NoticeBody")
+        self.body.setWordWrap(True)
+        self.actions = QGridLayout()
+        self.actions.setHorizontalSpacing(8)
+        self.actions.setVerticalSpacing(7)
+        self.detail = QLabel("", self)
+        self.detail.setObjectName("NoticeDetail")
+        self.detail.setWordWrap(True)
+        self.detail.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.detail.hide()
+        self.btn_detail = QPushButton("详情", self)
+        self.btn_detail.setCheckable(True)
+        self.btn_detail.setCursor(Qt.PointingHandCursor)
+        self.btn_detail.setFixedHeight(26)
+        self.btn_detail.setStyleSheet(
+            "QPushButton{background:transparent;border:0;color:#8f9bb0;font-size:11px;"
+            "text-align:left;padding:0;}"
+            "QPushButton:hover{color:#dbe4f3;}")
+        self.btn_detail.toggled.connect(self._toggle_detail)
+        self.btn_detail.hide()
+        lay.addWidget(self.title)
+        lay.addWidget(self.body)
+        lay.addLayout(self.actions)
+        lay.addWidget(self.btn_detail)
+        lay.addWidget(self.detail)
+        self.hide()
+
+    def _toggle_detail(self, checked: bool) -> None:
+        self.detail.setVisible(bool(checked))
+        self.btn_detail.setText("收起详情" if checked else "详情")
+        self.adjustSize()
+
+    def set_message(self, title: str, body: str, detail: str = "") -> None:
+        self.title.setText(title)
+        self.body.setText(body)
+        self.detail.setText(f"技术详情：{detail}" if detail else "")
+        self.detail.hide()
+        self.btn_detail.setChecked(False)
+        self.btn_detail.setText("详情")
+        self.btn_detail.setVisible(bool(detail))
+        self.clear_actions()
+
+    def clear_actions(self) -> None:
+        while self.actions.count():
+            item = self.actions.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+    def add_action(self, text: str, callback, primary: bool = False) -> None:
+        b = QPushButton(text, self)
+        b.setCursor(Qt.PointingHandCursor)
+        b.setFixedHeight(30)
+        if primary:
+            b.setStyleSheet(
+                "QPushButton{background:#4d7cff;border:1px solid #4d7cff;color:#fff;"
+                "border-radius:6px;padding:0 14px;font-size:12px;font-weight:600;}"
+                "QPushButton:hover{background:#6b92ff;}")
+        else:
+            b.setStyleSheet(
+                "QPushButton{background:rgba(255,255,255,0.06);border:1px solid #394252;"
+                "color:#d5deed;border-radius:6px;padding:0 12px;font-size:12px;}"
+                "QPushButton:hover{border-color:#5d86ff;color:#fff;}")
+        b.clicked.connect(callback)
+        idx = self.actions.count()
+        self.actions.addWidget(b, idx // 3, idx % 3)
+        self.adjustSize()
+
+
 # --------------------------------------------------------------------------- 播放页
 class PlayerPage(QWidget):
     backRequested = Signal()
@@ -852,6 +980,8 @@ class PlayerPage(QWidget):
         self._resolved = ResolveCache()
         self._prefetching: set[str] = set()
         self._prefetch_tried: set[str] = set()
+        self._alt_gen = 0
+        self._alt_cache: dict[str, List[TitleDetail]] = {}
 
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
@@ -942,6 +1072,10 @@ class PlayerPage(QWidget):
             "QPushButton:hover{background:#6b92ff;}")
         self.retry.hide()
         self.retry.clicked.connect(lambda: self._load(self.index))
+
+        # 错误提示只保留一个卡片：人话 + 操作按钮 + 可折叠技术详情。
+        self.notice = PlayerNotice(self.stage)
+        self.notice.hide()
 
         # 选集侧栏
         self.rail = EpisodeRail()
@@ -1097,6 +1231,8 @@ class PlayerPage(QWidget):
         self.controls.set_times(0, 0)
         self.status.setText("")
         self._show_hint("")
+        if hasattr(self, "notice"):
+            self.notice.hide()
         self._sync_center()
 
     def _finish_loading(self) -> None:
@@ -1106,16 +1242,20 @@ class PlayerPage(QWidget):
     def _on_first_frame(self) -> None:
         if self._loading:
             self._finish_loading()
+        if self.detail and self.source_id:
+            _save_playback_pref(self.detail.title, self.source_id)
         self._apply_pending_seek()
 
     def _sync_center(self) -> None:
-        """中央图标：加载 > 暂停；播放中不再显示中央暂停图标。
+        """中央图标：加载 > 暂停；错误卡片显示时不叠播放图标。
 
         播放中移动鼠标只应把底部控制条唤出，画面中央保持干净；只有真正暂停
         （或加载中）才显示中央状态图标。
         """
         if self._loading:
             mode, visible = "loading", True
+        elif self.hint.isVisible() or (hasattr(self, "notice") and self.notice.isVisible()):
+            mode, visible = "pause", False
         elif self.player.playbackState() in (QMediaPlayer.PausedState, QMediaPlayer.StoppedState):
             mode, visible = "play", True
         else:
@@ -1190,9 +1330,7 @@ class PlayerPage(QWidget):
                 return
             self._finish_loading()
             self.status.setText("解析失败")
-            self._show_hint(f"{msg}\n\n可以点“重新解析”，或在片源页换一个源。", retry=True)
-            if self.detail:
-                self._try_fallback(msg)
+            self._show_play_error("这集暂时解析不出来", str(msg), self.index)
 
         run_async(resolve, ok, bad)
 
@@ -1226,56 +1364,118 @@ class PlayerPage(QWidget):
 
         run_async(work, ok, bad)
 
-    def _try_fallback(self, reason: str) -> None:
-        """当前源解析失败时，按标题到其它源找同名作品并续播同一集。"""
-        if not self.detail or not self.detail.title:
+    def _show_play_error(self, title: str, detail: str, index: int) -> None:
+        """只显示一个人话错误卡片；技术详情折叠，并异步列出真实可选源。"""
+        if not hasattr(self, "notice"):
             return
-        title, index, src_id = self.detail.title, self.index, self.source_id
-        gen = self._resolve_gen
+        info = humanize_error(detail)
+        body = "可以重新解析；如果还是不行，换一个可用片源继续看。"
+        self.hint.hide()
+        self.retry.hide()
+        self.notice.set_message(title or info.title, body, info.detail)
+        self.notice.add_action("重新解析", lambda: self._load(index), primary=True)
+        if self.spec and self.spec.lines:
+            for i, line in enumerate(self.spec.lines):
+                if i == self.line:
+                    continue
+                name = str(line.get("name") or f"线路{i + 1}")
+                self.notice.add_action(
+                    f"线路：{name}", lambda _c=False, n=i: self._switch_line(n))
+        self.notice.show()
+        self.notice.raise_()
+        self._layout_overlays()
+        self._sync_center()
+        self._list_alternate_sources()
+
+    def _switch_line(self, line: int) -> None:
+        self.line = max(0, int(line))
+        self._load(self.index)
+
+    def _switch_alt_source(self, detail: TitleDetail) -> None:
+        start = max(0, min(self.index, len(detail.all_episodes) - 1))
+        pos = int(self.player.position() or 0)
+        self.play_series(detail, detail.source_id, start=start, resume_ms=pos or None)
+
+    def _list_alternate_sources(self) -> None:
+        """按标题找同剧其它源，列出可点的换源按钮，而不是悄悄失败。"""
+        if not self.detail or not self.detail.title or not hasattr(self, "notice"):
+            return
+        title = self.detail.title
+        current = self.source_id
+        cached = self._alt_cache.get(title)
+        if cached is not None:
+            self._paint_alternate_sources(cached)
+            return
+        self._alt_gen += 1
+        gen = self._alt_gen
+        preferred = _last_good_source(title)
 
         def work():
-            groups = self.catalog.search_all(title, 1, exclude=[src_id])
             norm = lambda s: "".join(ch for ch in (s or "").lower() if ch.isalnum())
             want = norm(title)
-            for src, page, _err in groups:
-                if src.id == src_id:
+            groups = self.catalog.search_all(title, 1, exclude=[current])
+            rows: List[TitleDetail] = []
+            for src, page, err in groups:
+                if err or src.id == current:
                     continue
-                for item in [x for sec in page.sections for x in sec.items]:
-                    got = norm(item.title)
-                    if not got or not (want == got or want in got or got in want):
-                        continue
-                    other = self.catalog.detail(src.id, item.url)
-                    eps = other.all_episodes
-                    if not eps:
-                        continue
-                    ep = eps[min(index, len(eps) - 1)]
-                    spec = self.catalog.resolve(src.id, ep, 0)
-                    return other, src.id, ep, spec
-            raise RuntimeError("没有找到同名作品的其它片源")
+                match = None
+                for sec in getattr(page, "sections", []) or []:
+                    for item in getattr(sec, "items", []) or []:
+                        got = norm(getattr(item, "title", ""))
+                        if got and (want == got or want in got or got in want):
+                            match = item
+                            break
+                    if match:
+                        break
+                if not match:
+                    continue
+                try:
+                    other = self.catalog.detail(src.id, match.url)
+                except Exception:  # noqa: BLE001
+                    continue
+                if not other.all_episodes:
+                    continue
+                if not other.source_id:
+                    other.source_id = src.id
+                if not other.source_name:
+                    other.source_name = src.name
+                rows.append(other)
+            rows.sort(key=lambda d: (0 if d.source_id == preferred else 1,
+                                     -len(d.all_episodes)))
+            return rows[:6]
 
-        def ok(result: object) -> None:
-            if gen != self._resolve_gen:
+        def ok(rows: object) -> None:
+            if gen != self._alt_gen:
                 return
-            other, sid, ep, spec = result  # type: ignore[misc]
-            self.detail, self.source_id = other, sid
-            try:
-                self.index = next(i for i, x in enumerate(other.all_episodes)
-                                  if x.url == ep.url or (x.episode_id and x.episode_id == ep.episode_id))
-            except StopIteration:
-                self.index = min(self.index, len(other.all_episodes) - 1)
-            self.title.setText(other.title)
-            self.badge.setText(other.source_name + " · 自动切换")
-            self.setProperty("copyLink", ep.url)
-            self.title.setProperty("copyLink", ep.url)
-            self.rail.refresh(other, self.index)
-            self.subtitle.setText(episode_caption(other.title, ep))
-            self._apply_spec(spec)
-            self.toast.emit(f"{reason.splitlines()[0][:60]}，已自动切换到「{other.source_name}」同名剧集")
+            data = list(rows) if isinstance(rows, list) else []
+            self._alt_cache[title] = data
+            if self.notice.isVisible():
+                self._paint_alternate_sources(data)
 
-        def bad(msg: str) -> None:
-            self.status.setText("解析失败")
+        def bad(_msg: str) -> None:
+            if gen == self._alt_gen and self.notice.isVisible():
+                self._paint_alternate_sources([])
 
         run_async(work, ok, bad)
+
+    def _paint_alternate_sources(self, rows: List[TitleDetail]) -> None:
+        current = self.source_id
+        shown = 0
+        for other in rows:
+            if other.source_id == current:
+                continue
+            label = f"换到 {other.source_name or other.source_id}"
+            self.notice.add_action(
+                label,
+                lambda _c=False, d=other: self._switch_alt_source(d))
+            shown += 1
+            if shown >= 4:
+                break
+        if not shown:
+            self.notice.body.setText(
+                self.notice.body.text().split("\n")[0] + "\n没有找到其它可用的同名片源。")
+        self.notice.adjustSize()
+        self._layout_overlays()
 
     def _apply_spec(self, spec: PlaySpec) -> None:
         self.spec = spec
@@ -1502,12 +1702,15 @@ class PlayerPage(QWidget):
         self._resolved.pop(self._episode_cache_key(self.index))
         self._finish_loading()
         self.status.setText("播放出错")
-        self._show_hint(f"播放出错：{message or error}\n可切换线路或重新解析。", retry=True)
+        raw = f"{message or error}"
+        self._show_play_error("这集暂时放不出来", raw, self.index)
 
     # ------------------------------------------------------------- 视图辅助
     def _show_hint(self, text: str, retry: bool = False) -> None:
         self.hint.setText(text)
         if text:
+            if hasattr(self, "notice"):
+                self.notice.hide()
             self.hint.show()
             self.retry.setVisible(retry)
             self._layout_overlays()
@@ -1517,6 +1720,7 @@ class PlayerPage(QWidget):
         else:
             self.hint.hide()
             self.retry.hide()
+        self._sync_center()
 
     def _show_controls(self) -> None:
         self.unsetCursor()
@@ -1573,6 +1777,13 @@ class PlayerPage(QWidget):
             self.hint.setGeometry((w - hw) // 2, (h - hh) // 2 - 12, hw, hh)
             if self.retry.isVisible():
                 self.retry.setGeometry((w - 110) // 2, (h - hh) // 2 + hh - 30, 110, 30)
+        if hasattr(self, "notice") and self.notice.isVisible():
+            self.notice.adjustSize()
+            nw = min(620, max(380, w // 2))
+            self.notice.setFixedWidth(nw)
+            nh = max(120, self.notice.sizeHint().height())
+            self.notice.setGeometry((w - nw) // 2, (h - nh) // 2, nw, nh)
+            self.notice.raise_()
 
     def resizeEvent(self, ev) -> None:  # noqa: N802
         super().resizeEvent(ev)

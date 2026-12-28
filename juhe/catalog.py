@@ -69,7 +69,8 @@ class CatalogService:
                 try:
                     out.append((src, fut.result(timeout=45), ""))
                 except Exception as exc:  # noqa: BLE001
-                    out.append((src, CatalogPage(sections=[], pages=1, page=1), str(exc)[:160]))
+                    out.append((src, CatalogPage(sections=[], pages=1, page=1),
+                                str(exc)[:500]))
         out.sort(key=lambda x: 0 if x[0].id == "yeguo" else 1)
         return out
 
