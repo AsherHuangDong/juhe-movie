@@ -197,6 +197,7 @@ class DiscoverPage(QWidget):
         self._req_seq = 0
         self._skipped_sources: set[str] = set()
         self._work_flow = None
+        self._history_mode = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 18, 22, 12)
@@ -208,6 +209,9 @@ class DiscoverPage(QWidget):
         self.search.searchChanged.connect(self._on_search_changed)
         self.btn_link = ghost("直链播放")
         self.btn_link.clicked.connect(self._ask_link)
+        self.btn_history = ghost("历史记录")
+        self.btn_history.setToolTip("查看看过的剧集和进度")
+        self.btn_history.clicked.connect(self._open_history)
         self.sort_group = QButtonGroup(self)
         self.sort_group.setExclusive(True)
         for i, (label, key) in enumerate(self.SORTS):
@@ -218,6 +222,7 @@ class DiscoverPage(QWidget):
             hlay.addWidget(b)
         hlay.addWidget(self.search)
         hlay.addWidget(self.btn_link)
+        hlay.addWidget(self.btn_history)
         self.sort_group.buttonClicked.connect(self._on_sort)
         root.addWidget(head)
 
@@ -228,19 +233,41 @@ class DiscoverPage(QWidget):
         self.body_lay = QVBoxLayout(self.body)
         self.body_lay.setContentsMargins(0, 0, 6, 0)
         self.body_lay.setSpacing(18)
-
-        self.continue_box = QWidget()
-        cbox = QVBoxLayout(self.continue_box)
-        cbox.setContentsMargins(0, 0, 0, 0)
-        cbox.setSpacing(10)
-        self.continue_head = SectionHeader("继续观看", "从上次停下的地方接着看")
-        cbox.addWidget(self.continue_head)
-        self.continue_flow = FlowWidget(h_spacing=12, v_spacing=12)
-        cbox.addWidget(self.continue_flow)
-        self.body_lay.addWidget(self.continue_box)
         self.body_lay.addStretch(1)
         self.scroll.setWidget(self.body)
         self.stack.addWidget(self.scroll)
+
+        # 历史记录独立成页，入口在顶部同一行；发现页不再占用首屏
+        self.history_page = QWidget()
+        hroot = QVBoxLayout(self.history_page)
+        hroot.setContentsMargins(0, 0, 6, 0)
+        hroot.setSpacing(12)
+        hhead = QHBoxLayout()
+        hhead.setSpacing(8)
+        self.btn_back_history = ghost("← 返回发现")
+        self.btn_back_history.clicked.connect(self._close_history)
+        htitle = QLabel("历史记录")
+        htitle.setObjectName("SectionTitle")
+        self.history_note = QLabel("")
+        self.history_note.setObjectName("SectionNote")
+        hhead.addWidget(self.btn_back_history)
+        hhead.addWidget(htitle)
+        hhead.addStretch(1)
+        hhead.addWidget(self.history_note)
+        hroot.addLayout(hhead)
+
+        self.history_scroll = QScrollArea()
+        self.history_scroll.setWidgetResizable(True)
+        self.history_body = QWidget()
+        hbody_lay = QVBoxLayout(self.history_body)
+        hbody_lay.setContentsMargins(0, 0, 0, 0)
+        hbody_lay.setSpacing(0)
+        self.history_flow = FlowWidget(h_spacing=12, v_spacing=12)
+        hbody_lay.addWidget(self.history_flow)
+        hbody_lay.addStretch(1)
+        self.history_scroll.setWidget(self.history_body)
+        hroot.addWidget(self.history_scroll, 1)
+        self.stack.addWidget(self.history_page)
 
         self.placeholder = QLabel("正在加载片单…")
         self.placeholder.setAlignment(Qt.AlignCenter)
@@ -248,7 +275,9 @@ class DiscoverPage(QWidget):
         self.stack.addWidget(self.placeholder)
         root.addWidget(self.stack, 1)
 
-        pager = QHBoxLayout()
+        self.pager_box = QWidget()
+        pager = QHBoxLayout(self.pager_box)
+        pager.setContentsMargins(0, 0, 0, 0)
         pager.setSpacing(8)
         self.btn_prev = ghost("上一页")
         self.btn_next = ghost("下一页")
@@ -262,14 +291,17 @@ class DiscoverPage(QWidget):
         pager.addWidget(self.page_label)
         pager.addWidget(self.btn_next)
         pager.addStretch(1)
-        root.addLayout(pager)
+        root.addWidget(self.pager_box)
         self.reload_history()
 
-    # ---------------------------------------------------------- 继续观看
-    def reload_history(self) -> None:
-        self.continue_flow.clear()
+    # ---------------------------------------------------------- 历史记录
+    def reload_history(self, force: bool = False) -> None:
+        """历史记录独立成页：只有打开历史或明确强制刷新时才重建卡片。"""
+        if not force and not self._history_mode:
+            return
+        self.history_flow.clear()
         try:
-            entries = self.history.recent(8)
+            entries = self.history.recent(60)
         except Exception:
             entries = []
         for entry in entries:
@@ -277,11 +309,33 @@ class DiscoverPage(QWidget):
             card.clicked.connect(
                 lambda e: self.resumeItem.emit(e.source_id, e.detail_url,
                                                 e.episode_index, e.position_ms))
-            self.continue_flow.add(card)
-        show = bool(entries) and not self.keyword
-        self.continue_box.setVisible(show)
-        self.continue_head.set_text(
-            "继续观看", f"{len(entries)} 部未看完" if entries else "从上次停下的地方接着看")
+            self.history_flow.add(card)
+        self.history_note.setText(
+            f"{len(entries)} 部未看完" if entries else "还没有观看记录")
+        self._fit_history_flow()
+
+    def _open_history(self) -> None:
+        self._history_mode = True
+        self.reload_history(force=True)
+        self.stack.setCurrentWidget(self.history_page)
+        self.pager_box.hide()
+        bar = self.history_scroll.verticalScrollBar()
+        bar.setValue(bar.minimum())
+
+    def _close_history(self) -> None:
+        self._history_mode = False
+        self.stack.setCurrentWidget(self.scroll)
+        self.pager_box.show()
+        self._scroll_top()
+
+    def _fit_history_flow(self) -> None:
+        """历史卡片固定 336x118，按列数显式算高，避免只出一行。"""
+        count = self.history_flow._flow.count()
+        width = self.history_scroll.viewport().width()
+        width = width - 8 if width > 200 else 1040
+        cols = max(1, int((width + 12) // 348))
+        rows = max(1, (count + cols - 1) // cols)
+        self.history_flow.setFixedHeight(rows * 118 + max(0, rows - 1) * 12 + 8)
 
 
     # ---------------------------------------------------------- 数据加载
@@ -474,6 +528,8 @@ class DiscoverPage(QWidget):
         self.btn_prev.setEnabled(self.page > 1)
         self.btn_next.setEnabled(self.page < self.pages)
 
+        if self._history_mode:
+            return
         if not merged and self.keyword:
             self.placeholder.setText(f"搜索“{self.keyword}”没有结果")
             self.stack.setCurrentWidget(self.placeholder)
@@ -500,6 +556,8 @@ class DiscoverPage(QWidget):
     def resizeEvent(self, ev) -> None:  # noqa: N802
         super().resizeEvent(ev)
         self._fit_work_flow()
+        if self._history_mode:
+            self._fit_history_flow()
 
     def _open_work(self, item: CatalogItem) -> None:
         """作品卡只带一个入口进详情；其余源作为 variants 一并带过去。"""
@@ -517,6 +575,8 @@ class DiscoverPage(QWidget):
             self.reload(target)
 
     def _on_sort(self, btn: QPushButton) -> None:
+        if self._history_mode:
+            self._close_history()
         self.sort = str(btn.property("sortKey") or "updated")
         self.page = 1
         self._skipped_sources.clear()
@@ -527,6 +587,8 @@ class DiscoverPage(QWidget):
         if text == self.keyword:
             # 输入清空后仍为空：不重新取数据
             return
+        if self._history_mode:
+            self._close_history()
         self.page = 1
         self.keyword = text
         self._skipped_sources.clear()
