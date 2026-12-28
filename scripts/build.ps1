@@ -7,6 +7,8 @@
       pwsh -File scripts\build.ps1 -Python "C:\...\python.exe"
 
   产物：
+      release\juhe-movie-<version>-win64.exe
+      release\juhe-movie-<version>-win64.exe.sha256
       release\juhe-movie-<version>-win64.zip
       release\juhe-movie-<version>-win64.zip.sha256
 #>
@@ -79,12 +81,34 @@ if (-not (Test-Path -LiteralPath $Exe)) { throw "没有生成 exe：$Exe" }
 $p = Start-Process -FilePath $Exe -ArgumentList "--self-test" -WorkingDirectory $AppDir -Wait -PassThru
 if ($p.ExitCode -ne 0) { throw "打包产物自检失败，退出码 $($p.ExitCode)" }
 
+# 单文件 exe：给“下载后双击即用”的用户；启动时会解包到临时目录，数据仍写 exe 同目录。
+$OnefileDist = Join-Path $Dist "onefile"
+$OnefileWork = Join-Path $Build "onefile"
+& $Python -m PyInstaller --noconfirm --clean --distpath $OnefileDist --workpath $OnefileWork juhe_onefile.spec
+if ($LASTEXITCODE -ne 0) { throw "单文件 exe 构建失败" }
+$OnefileExe = Join-Path $OnefileDist "juhe-movie.exe"
+if (-not (Test-Path -LiteralPath $OnefileExe)) { throw "没有生成单文件 exe：$OnefileExe" }
+
+$SelfTestDir = Join-Path $env:TEMP "juhe-onefile-selftest-$PID"
+New-Item -ItemType Directory -Force -Path $SelfTestDir | Out-Null
+try {
+    $SelfTestExe = Join-Path $SelfTestDir "juhe-movie.exe"
+    Copy-Item -LiteralPath $OnefileExe -Destination $SelfTestExe -Force
+    $q = Start-Process -FilePath $SelfTestExe -ArgumentList "--self-test" -WorkingDirectory $SelfTestDir -Wait -PassThru
+    if ($q.ExitCode -ne 0) { throw "单文件 exe 自检失败，退出码 $($q.ExitCode)" }
+} finally {
+    Remove-Item -LiteralPath $SelfTestDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 if (Test-Path -LiteralPath $Release) { Remove-Item -LiteralPath $Release -Recurse -Force }
 New-Item -ItemType Directory -Path $Release | Out-Null
 $Stage = Join-Path $Release "聚合影库-$Version-win64"
 New-Item -ItemType Directory -Path $Stage | Out-Null
 Copy-Item -Path (Join-Path $AppDir "*") -Destination $Stage -Recurse -Force
 Copy-Item -LiteralPath (Join-Path $Root "README.md") -Destination (Join-Path $Stage "README.md") -Force
+if (Test-Path -LiteralPath (Join-Path $Root "LICENSE")) {
+    Copy-Item -LiteralPath (Join-Path $Root "LICENSE") -Destination (Join-Path $Stage "LICENSE") -Force
+}
 
 $Readme = @"
 聚合影库 $Version（Windows x64 便携版）
@@ -106,8 +130,15 @@ Compress-Archive -LiteralPath $Stage -DestinationPath $Zip -CompressionLevel Opt
 $Hash = (Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash.ToLowerInvariant()
 Set-Content -LiteralPath "$Zip.sha256" -Value "$Hash  $(Split-Path -Leaf $Zip)" -Encoding UTF8
 
+$SingleExe = Join-Path $Release "juhe-movie-$Version-win64.exe"
+Copy-Item -LiteralPath $OnefileExe -Destination $SingleExe -Force
+$SingleHash = (Get-FileHash -LiteralPath $SingleExe -Algorithm SHA256).Hash.ToLowerInvariant()
+Set-Content -LiteralPath "$SingleExe.sha256" -Value "$SingleHash  $(Split-Path -Leaf $SingleExe)" -Encoding UTF8
+
 Write-Host ""
 Write-Host "构建完成：" -ForegroundColor Green
+Write-Host "  $SingleExe"
+Write-Host "  SHA256 $SingleHash"
 Write-Host "  $Zip"
 Write-Host "  SHA256 $Hash"
 Write-Host "  目录 $Stage"

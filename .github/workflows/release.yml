@@ -28,6 +28,7 @@ jobs:
         with:
           name: juhe-windows-x64
           path: |
+            release/*.exe
             release/*.zip
             release/*.sha256
           if-no-files-found: error
@@ -39,7 +40,7 @@ jobs:
         run: |
           $tag = "${{ github.ref_name }}"
           $assets = Get-ChildItem -LiteralPath release -File |
-            Where-Object { $_.Extension -in ".zip", ".sha256" } |
+            Where-Object { $_.Extension -in ".exe", ".zip", ".sha256" } |
             ForEach-Object { $_.FullName }
           gh release view $tag 2>$null
           if ($LASTEXITCODE -eq 0) {
