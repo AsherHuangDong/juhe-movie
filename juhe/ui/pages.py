@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComb
 
 from .. import diagnostics as diag
 from .. import library as lib
+from .. import library_health as lib_health
 from ..config import DATA_DIR, Settings
 from ..domain import CatalogItem, Episode, TitleDetail
 from ..history import HistoryEntry, HistoryStore, normalize_title
@@ -27,6 +28,7 @@ from ..version import version_text
 from . import images
 from .async_task import run_async
 from .layout import FlowWidget
+from .library_health import LibraryHealthDialog, PassportDialog
 from .theme import C
 from .widgets import (CoverLabel, PosterCard, SearchEdit, SectionHeader, chip, ghost,
                       link_action, primary)
@@ -1242,6 +1244,9 @@ class LibraryPage(QWidget):
         self.count = QLabel("")
         self.count.setObjectName("Dim")
         hlay.addWidget(self.count)
+        self.health_hint = QLabel("")
+        self.health_hint.setObjectName("Mute")
+        hlay.addWidget(self.health_hint)
         root.addWidget(head)
 
         tools = QHBoxLayout()
@@ -1261,9 +1266,12 @@ class LibraryPage(QWidget):
         self.btn_folder.clicked.connect(self._open_folder)
         self.btn_refresh = ghost("刷新")
         self.btn_refresh.clicked.connect(self.reload)
+        self.btn_health = ghost("片库健康")
+        self.btn_health.clicked.connect(self._open_health)
         self.btn_updater = ghost("打开追更管家")
         self.btn_updater.clicked.connect(self._open_updater)
-        for w in (self.btn_play, self.btn_folder, self.btn_refresh, self.btn_updater):
+        for w in (self.btn_play, self.btn_folder, self.btn_refresh,
+                  self.btn_health, self.btn_updater):
             tools.addWidget(w)
         tools.addStretch(1)
         root.addLayout(tools)
@@ -1295,7 +1303,36 @@ class LibraryPage(QWidget):
 
     def _fill(self, rows: object) -> None:
         self.rows = list(rows) if rows else []
+        self._update_health_hint()
         self._apply_filter()
+
+    def _update_health_hint(self) -> None:
+        report = lib_health.load_last_report()
+        summary = report.get("summary") if isinstance(report, dict) else {}
+        if not summary:
+            self.health_hint.setText("健康：未体检")
+            self.health_hint.setStyleSheet(f"color:{C['text_mute']};")
+            self.btn_health.setText("片库健康")
+            return
+        pending = int(summary.get("error") or 0) + int(summary.get("warn") or 0)
+        if pending:
+            self.health_hint.setText(f"健康：{pending} 项待处理")
+            self.health_hint.setStyleSheet(f"color:{C['warn']};")
+            self.btn_health.setText(f"片库健康 · {pending}")
+        else:
+            info = int(summary.get("info") or 0)
+            self.health_hint.setText("健康：正常" + (f" · {info} 条提示" if info else ""))
+            self.health_hint.setStyleSheet(f"color:{C['ok']};")
+            self.btn_health.setText("片库健康")
+
+    def _open_health(self) -> None:
+        LibraryHealthDialog(self.rows, self).exec()
+        self._update_health_hint()
+
+    def _open_passport(self) -> None:
+        row = self._selected_row()
+        if row:
+            PassportDialog(row, self).exec()
 
     def _status(self, row: dict) -> Tuple[str, str]:
         local = int(row.get("latest_local") or 0)
@@ -1442,6 +1479,7 @@ class LibraryPage(QWidget):
             f.get("role") == "merged" for f in (row.get("files") or [])) else "最新集"))
         act_latest = menu.addAction("播放本地最新下载集")
         act_detail = menu.addAction("查看片源详情")
+        act_passport = menu.addAction("内容护照")
         act_folder = menu.addAction("打开所在文件夹")
         act_link = menu.addAction("复制剧集链接")
         act_updater = menu.addAction("打开追更管家")
@@ -1460,6 +1498,8 @@ class LibraryPage(QWidget):
         elif act == act_detail:
             self.openDetail.emit(str(row.get("source_id") or ""),
                                  str(row.get("source_url") or ""))
+        elif act == act_passport:
+            self._open_passport()
         elif act == act_folder:
             self._open_folder()
         elif act == act_link:

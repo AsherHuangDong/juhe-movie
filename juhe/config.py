@@ -25,6 +25,7 @@ CONFIG_FILE = os.path.join(DATA_DIR, "juhe_config.json")
 HISTORY_FILE = os.path.join(DATA_DIR, "juhe_history.db")
 CONTENT_FILE = os.path.join(DATA_DIR, "juhe_content.db")
 HEALTH_FILE = os.path.join(DATA_DIR, "juhe_source_health.json")
+LIBRARY_HEALTH_FILE = os.path.join(DATA_DIR, "juhe_library_health.json")
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "out": os.path.join(DATA_DIR, "downloads"),
