@@ -975,6 +975,7 @@ class PlayerPage(QWidget):
         self._cache_key = ""
         self._local_media = False
         self._resume_override: Optional[int] = None
+        self._resume_exact = False
         self._last_history_save = 0.0
         self._history_key = ""
         self._resolved = ResolveCache()
@@ -1171,6 +1172,7 @@ class PlayerPage(QWidget):
         self._prefetching.clear()
         self._prefetch_tried.clear()
         self._resume_override = resume_ms
+        self._resume_exact = resume_ms is not None
         self.detail = detail
         self.source_id = source_id
         self.line = line
@@ -1371,6 +1373,7 @@ class PlayerPage(QWidget):
         self.spec = None
         self.detail = None
         self._resume_override = None
+        self._resume_exact = False
         self._resolved.clear()
         self._prefetching.clear()
         self._prefetch_tried.clear()
@@ -1504,6 +1507,9 @@ class PlayerPage(QWidget):
         ep = episodes[self.index]
         resume = self._resume_override
         self._resume_override = None
+        # 换源/外部指定进度属于“精确续播”：即使是片头几秒或接近片尾，
+        # 也要落到同一个时间点，不能按普通历史续播的阈值跳过。
+        self._resume_exact = resume is not None
         if resume is None:
             resume = self.history.resume_position(self.detail, self.source_id, self.index)
         self._pending_seek = max(0, int(resume or 0))
@@ -1827,6 +1833,11 @@ class PlayerPage(QWidget):
 
     # ------------------------------------------------------------- 引擎事件
     def _on_position(self, pos: int) -> None:
+        # 换源后的续播要等真实时长就绪；部分 HLS 源起播时先报 0，等
+        # Loaded/首帧时 duration 仍为 0，之后再没有机会触发 seek。
+        # 只要已经开始出位置，就再尝试一次，避免从 0 重新播放。
+        if self._pending_seek > 0 and pos > 0:
+            self._apply_pending_seek()
         if self.player.duration() > 0:
             self.controls.set_seek(pos, self.player.duration())
         self.controls.set_times(pos, self.player.duration())
@@ -1846,12 +1857,20 @@ class PlayerPage(QWidget):
     def _apply_pending_seek(self) -> None:
         if self._pending_seek <= 0:
             return
+        # 旧媒体 stop()/Loaded 信号可能在新地址挂载前到达；此时 duration 还是
+        # 上一条视频的，seek 会被丢掉。等新片首帧、确实进入播放态再恢复。
+        if self._loading or self.player.playbackState() == QMediaPlayer.StoppedState:
+            return
         dur = self.player.duration()
         if dur <= 1000:
             return
         target = min(self._pending_seek, max(0, dur - 1000))
         self._pending_seek = 0
-        if 3000 <= target < dur * 0.95:
+        if target <= 0:
+            return
+        # 换源/外部带入的进度按精确值恢复；普通历史续播仍跳过片头和片尾，
+        # 避免刚开始就结束。
+        if self._resume_exact or 3000 <= target < dur * 0.95:
             self.player.setPosition(target)
             self.toast.emit(f"已续播到 {format_clock(target)}")
 
