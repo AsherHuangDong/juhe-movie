@@ -1701,9 +1701,9 @@ class LibraryPage(QWidget):
         tools.addStretch(1)
         root.addLayout(tools)
 
-        self.table = QTableWidget(0, 9)
+        self.table = QTableWidget(0, 8)
         self.table.setHorizontalHeaderLabels(
-            ["作品", "季", "本地最新", "源最新", "文件 / 大小", "来源", "更新时间", "状态", "操作"])
+            ["作品", "季", "本地最新", "源最新", "文件 / 大小", "来源", "更新时间", "状态"])
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -1712,8 +1712,7 @@ class LibraryPage(QWidget):
         self.table.setProperty("ownContextMenu", True)
         self.table.customContextMenuRequested.connect(self._menu)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        for i, wdt in ((1, 62), (2, 78), (3, 70), (4, 145), (5, 130), (6, 152),
-                       (7, 86), (8, 112)):
+        for i, wdt in ((1, 62), (2, 78), (3, 70), (4, 145), (5, 130), (6, 152), (7, 86)):
             self.table.setColumnWidth(i, wdt)
         self.table.doubleClicked.connect(self._play_selected)
         self.table.cellClicked.connect(self._on_cell_clicked)
@@ -1859,26 +1858,8 @@ class LibraryPage(QWidget):
             elif status == "已最新":
                 st.setToolTip("本地 1..N 连续，且源最新不少于本地。")
             self.table.setItem(r, 7, st)
-            self.table.setCellWidget(r, 8, self._folder_cell(row))
         total = sum(float(r.get("size") or 0) for r in self.view)
         self.count.setText(f"{len(self.view)} 部 · {human_size(total)}")
-
-    def _folder_cell(self, row: dict) -> QWidget:
-        """每行一个“打开文件夹”动作，避免先选中再找顶部按钮。"""
-        holder = QWidget()
-        lay = QHBoxLayout(holder)
-        lay.setContentsMargins(2, 2, 2, 2)
-        btn = ghost("打开文件夹")
-        btn.setFixedHeight(26)
-        btn.setStyleSheet("font-size:12px; padding:0 8px;")
-        path = str(row.get("path") or "")
-        folder = os.path.dirname(path) if path else ""
-        btn.setToolTip(f"打开所在文件夹：{folder}" if folder else "本地文件不存在")
-        btn.setAccessibleName(f"打开 {row.get('title') or '作品'} 所在文件夹")
-        btn.setEnabled(bool(folder))
-        btn.clicked.connect(lambda _=False, item=row: self._open_folder_for(item))
-        lay.addWidget(btn)
-        return holder
 
     def _open_folder_for(self, row: dict) -> None:
         path = str(row.get("path") or "")
