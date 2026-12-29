@@ -25,6 +25,8 @@ from ..errors import humanize_error
 from ..history import HistoryEntry, HistoryStore, normalize_title
 from ..health import SourceHealthStore, health_text, health_tip, probe_source, probe_sources
 from ..net import human_size
+from ..source_plan import (episode_at, group_by_source, pick_episode_source,
+                           pick_primary, quality_height)
 from ..version import version_text
 from . import images
 from .async_task import run_async
@@ -203,7 +205,7 @@ class DiscoverPage(QWidget):
         root.setContentsMargins(22, 18, 22, 12)
         root.setSpacing(12)
 
-        head, hlay = _page_header("发现", "一部剧一张卡 · 进入详情选播放源")
+        head, hlay = _page_header("发现", "一部剧一张卡 · 详情看全集，播放与下载自动选高清源")
         self.search = SearchEdit()
         self.search.setFixedWidth(360)
         self.search.searchChanged.connect(self._on_search_changed)
@@ -818,6 +820,11 @@ class DetailPage(QWidget):
         self._same_gen = 0
         self._prefer: Optional[Tuple[int, int]] = None
         self.variants: List[CatalogItem] = []
+        # 详情页不展示源列表：这里保存同一部剧的全部已加载详情，
+        # 展示用集数最多的，播放/下载再按画质挑源。
+        self._known: Dict[str, TitleDetail] = {}
+        self._quality: Dict[str, int] = {}
+        self._quality_cache: Dict[Tuple[str, str], int] = {}
 
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 14, 22, 12)
@@ -862,21 +869,62 @@ class DetailPage(QWidget):
             self.variants = []
         self.setProperty("copyLink", url)
         self.detail = None
+        self._known = {}
+        self._quality = {}
         self._load_gen += 1
         gen = self._load_gen
         self._clear_body()
-        self.loading.setText("正在加载详情…")
+        self.loading.setText("正在汇总片源与画质…")
         self.loading.show()
 
-        def work():
-            return self.catalog.detail(source_id, url)
+        seeds: List[Tuple[str, str, str]] = []
+        seen: set[Tuple[str, str]] = set()
+        for item in [CatalogItem(title="", url=url, source_id=source_id)] + list(self.variants):
+            sid, link = str(item.source_id or ""), str(item.url or "")
+            if not sid or not link or (sid, link) in seen:
+                continue
+            seen.add((sid, link))
+            seeds.append((sid, link, str(item.source_name or "")))
 
-        def ok(detail: object) -> None:
+        def work():
+            rows: List[TitleDetail] = []
+            loaded: set[str] = set()
+            for sid, link, name in seeds:
+                if sid in loaded:
+                    continue
+                try:
+                    d = self.catalog.detail(sid, link)
+                except Exception:  # noqa: BLE001
+                    continue
+                if not d.all_episodes:
+                    continue
+                if not d.source_id:
+                    d.source_id = sid
+                if not d.source_name:
+                    d.source_name = name or sid
+                rows.append(d)
+                loaded.add(sid)
+            if not rows:
+                d = self.catalog.detail(source_id, url)
+                if not d.source_id:
+                    d.source_id = source_id
+                rows = [d]
+            quality = self._probe_qualities(rows) if len(rows) > 1 else {}
+            return rows, quality
+
+        def ok(result: object) -> None:
             if gen != self._load_gen:
                 return  # 旧详情的异步结果晚到，不能覆盖当前页
             self.loading.hide()
-            if hasattr(detail, "seasons"):
-                self._render(detail)  # type: ignore[arg-type]
+            rows, quality = result  # type: ignore[misc]
+            if not rows:
+                self.loading.setText("加载失败：没有拿到详情")
+                self.loading.show()
+                return
+            self._known = {str(d.source_id): d for d in rows if d.all_episodes}
+            self._quality = dict(quality or {})
+            primary = pick_primary(rows, self._quality) or rows[0]
+            self._render(primary)  # type: ignore[arg-type]
 
         def bad(msg: str) -> None:
             if gen != self._load_gen:
@@ -885,6 +933,30 @@ class DetailPage(QWidget):
             self.loading.show()
 
         run_async(work, ok, bad)
+
+    def _probe_qualities(self, details: List[TitleDetail]) -> Dict[str, int]:
+        """拉一次每个源的首集解析，拿到真实画质；失败就退回详情自带的线索。
+
+        只在后台线程调用。按“作品标题 + 片源”缓存，详情页反复打开不会重复解析。
+        """
+        out: Dict[str, int] = {}
+        for d in details:
+            sid = str(d.source_id or "")
+            if not sid:
+                continue
+            key = (normalize_title(d.title), sid)
+            hit = self._quality_cache.get(key)
+            if hit is None:
+                hit = 0
+                if d.all_episodes:
+                    try:
+                        spec = self.catalog.resolve(sid, d.all_episodes[0])
+                        hit = quality_height(str(spec.quality or ""))
+                    except Exception:  # noqa: BLE001
+                        hit = 0
+                self._quality_cache[key] = hit
+            out[sid] = int(hit or 0)
+        return out
 
     def _clear_body(self) -> None:
         self.ep_buttons = []
@@ -912,6 +984,11 @@ class DetailPage(QWidget):
         self.source_id = source_id
         self.url = url or detail.url or detail.page_url
         self.variants = list(variants or [])
+        self._known = {}
+        if not detail.source_id:
+            detail.source_id = source_id
+        self._known[str(detail.source_id or source_id)] = detail
+        self._quality = {}
         self.loading.hide()
         self._render(detail)
 
@@ -926,13 +1003,18 @@ class DetailPage(QWidget):
                 flat += 1
         return -1
 
-    def _render(self, detail: TitleDetail) -> None:
+    def _render(self, detail: TitleDetail, aggregate: bool = True) -> None:
         self._clear_body()  # 渲染前再清一次，避免任何迟到的旧布局残留
         self.detail = detail
+        sid = str(detail.source_id or self.source_id)
+        if sid:
+            detail.source_id = sid
+            self.source_id = sid
+            self._known[sid] = detail
         self._history_map = self.history.for_detail(detail)
         latest = self.history.latest_for_detail(detail)
         self.setProperty("copyLink", detail.url or self.url)
-        self.crumb.setText(f"{detail.source_name} / {detail.title}")
+        self.crumb.setText(detail.title)
 
         info = QHBoxLayout()
         info.setSpacing(18)
@@ -996,7 +1078,7 @@ class DetailPage(QWidget):
             self.btn_resume.setFixedHeight(36)
             self.btn_resume.setToolTip(f"{latest.episode_text} · {latest.progress_text}")
             self.btn_resume.clicked.connect(
-                lambda: self.playSeries.emit(detail, self.source_id, resume_index, self.variants))
+                lambda: self._play_context(latest.season_no, latest.episode_no))
             acts.addWidget(self.btn_resume)
         self.btn_sel_all = ghost("全选")
         self.btn_sel_none = ghost("清空")
@@ -1024,7 +1106,6 @@ class DetailPage(QWidget):
         wrap = QWidget()
         wrap.setLayout(info)
         self.body_lay.addWidget(wrap)
-        self._render_same_sources(detail)
 
         # 选集
         eps_head = SectionHeader("选集", f"共 {len(detail.all_episodes)} 集 · 单击播放，Ctrl + 单击多选")
@@ -1060,6 +1141,8 @@ class DetailPage(QWidget):
         if prefer:
             self._apply_prefer(*prefer)
         QTimer.singleShot(0, lambda: self.scroll.verticalScrollBar().setValue(0))
+        if aggregate:
+            self._aggregate_sources(detail)
 
     def _apply_prefer(self, season_no: int, episode_no: int) -> None:
         """切源后保持相同季/集，只选中不自动播放。"""
@@ -1136,34 +1219,72 @@ class DetailPage(QWidget):
         self.open(item.source_id, item.url, prefer=(season_no, episode_no),
                   variants=self.variants)
 
-    def _render_same_sources(self, detail: TitleDetail) -> None:
-        self.same_box = QWidget()
-        box = QVBoxLayout(self.same_box)
-        box.setContentsMargins(0, 0, 0, 0)
-        box.setSpacing(8)
-        self.same_head = SectionHeader("播放源", "正在查找其他片源…")
-        box.addWidget(self.same_head)
-        self.same_flow = FlowWidget(h_spacing=10, v_spacing=10)
-        box.addWidget(self.same_flow)
-        box.addStretch(1)
-        self.same_box.hide()
-        self.body_lay.addWidget(self.same_box)
+    def _rebuild_variants(self) -> List[CatalogItem]:
+        """播放页源下拉用：按已加载详情重建，不再依赖详情页的源卡片。"""
+        rows: Dict[str, CatalogItem] = {}
+        for item in self.variants:
+            sid = str(item.source_id or "")
+            if sid:
+                rows[sid] = item
+        for sid, d in self._known.items():
+            count = len(d.all_episodes)
+            if not sid or not count:
+                continue
+            rows[sid] = CatalogItem(
+                title=d.title, url=d.url or d.page_url, cover=d.cover,
+                sub=f"{count} 集", source_id=sid, source_name=d.source_name or sid,
+                kind=d.kind, extra={"episode_count": str(count)},
+            )
+        items = list(rows.values())
+        items.sort(key=lambda it: (-int(it.extra.get("episode_count") or 0),
+                                   it.source_name or it.source_id))
+        self.variants = items
+        return items
 
-        # 发现页已经带过来的源先立即可见，不用等全源搜索。
-        self._merge_variants([self._detail_variant(detail)])
-        self._paint_sources(detail)
+    def _accept_details(self, rows: List[TitleDetail], quality: Dict[str, int]) -> None:
+        for d in rows:
+            sid = str(d.source_id or "")
+            if sid and d.all_episodes:
+                self._known[sid] = d
+        self._quality.update({str(k): int(v or 0) for k, v in quality.items()})
+        self._rebuild_variants()
+        if not self.detail or not self._known:
+            return
+        primary = pick_primary(list(self._known.values()), self._quality)
+        if primary is None:
+            return
+        if len(primary.all_episodes) <= len(self.detail.all_episodes):
+            return
+        pos = self.scroll.verticalScrollBar().value()
+        self._render(primary, aggregate=False)
+        QTimer.singleShot(0, lambda: self.scroll.verticalScrollBar().setValue(pos))
 
+    def _aggregate_sources(self, detail: TitleDetail) -> None:
+        """后台补齐同剧其它源，只用于集数与画质决策，不再渲染“播放源”卡片。"""
         content = self.history.content
         work_id = content.bind_detail(detail, self.source_id or detail.source_id)
         key = normalize_title(detail.title)
         cached = self._same_cache.get(work_id)
         if cached is not None:
-            self._merge_variants([self._detail_variant(d) for d in cached])
-            self._paint_sources(detail)
+            self._same_gen += 1
+            gen = self._same_gen
+            snap = list(self._known.values())
+
+            def cached_work():
+                return self._probe_qualities(snap + list(cached))
+
+            def cached_ok(quality: object) -> None:
+                if gen != self._same_gen:
+                    return
+                self._accept_details(list(cached), dict(quality or {}))  # type: ignore[arg-type]
+
+            run_async(cached_work, cached_ok, lambda _msg: None)
             return
         self._same_gen += 1
         gen = self._same_gen
         title = detail.title
+        known_snapshot = list(self._known.values())
+        known_ids = {str(d.source_id or "") for d in known_snapshot}
 
         def same_title(other: str) -> bool:
             if normalize_title(other) == key:
@@ -1177,7 +1298,7 @@ class DetailPage(QWidget):
             rows: List[TitleDetail] = []
             groups = self.catalog.search_all(title, 1)
             for src, page, _err in groups:
-                if src.id == (self.source_id or detail.source_id):
+                if src.id in known_ids:
                     continue
                 match = None
                 for sec in getattr(page, "sections", []) or []:
@@ -1203,40 +1324,57 @@ class DetailPage(QWidget):
                 content.bind_detail(other, src.id, work_id=work_id, confidence=confidence)
                 rows.append(other)
             rows.sort(key=lambda d: len(d.all_episodes), reverse=True)
-            return rows[:8]
+            rows = rows[:8]
+            quality = self._probe_qualities(known_snapshot + rows)
+            return rows, quality
 
-        def ok(rows: object) -> None:
+        def ok(result: object) -> None:
             if gen != self._same_gen or not self.detail:
                 return
             if content.match_title(self.detail.title) != work_id:
                 return
-            self._same_cache[work_id] = list(rows)  # type: ignore[index]
-            self._merge_variants([self._detail_variant(d) for d in rows])  # type: ignore[arg-type]
-            self._paint_sources(self.detail)
+            rows, quality = result  # type: ignore[misc]
+            self._same_cache[work_id] = list(rows)
+            self._accept_details(list(rows), dict(quality or {}))
 
         def bad(_msg: str) -> None:
-            if gen == self._same_gen:
-                self._paint_sources(self.detail) if self.detail else None
+            # 补齐失败不影响当前详情，播放器里仍然可以手动换源。
+            return
 
         run_async(work, ok, bad)
 
-    def _paint_sources(self, detail: TitleDetail) -> None:
-        if not hasattr(self, "same_flow"):
+    def _episode_context(self, ep: Episode) -> Tuple[int, int]:
+        if self.detail:
+            for si, season in enumerate(self.detail.seasons, 1):
+                for ei, item in enumerate(season.episodes, 1):
+                    if item is ep:
+                        return si, ei
+        return self._season_idx + 1, 1
+
+    def _target_for_episode(self, ep: Episode) -> Tuple[TitleDetail, int]:
+        rows = list(self._known.values()) or ([self.detail] if self.detail else [])
+        season_no, episode_no = self._episode_context(ep)
+        hit = pick_episode_source(rows, season_no, episode_no, self._quality)
+        if hit is not None:
+            return hit
+        if not self.detail:
+            return self.detail, 0  # type: ignore[return-value]
+        idx = self.detail.all_episodes.index(ep) if ep in self.detail.all_episodes else 0
+        return self.detail, idx
+
+    def _play_episode(self, ep: Episode) -> None:
+        target, idx = self._target_for_episode(ep)
+        if not target:
             return
-        self.same_flow.clear()
-        rows = [v for v in self.variants if v.source_id]
-        if len(rows) <= 1:
-            self.same_box.hide()
+        self._rebuild_variants()
+        self.playSeries.emit(target, target.source_id or self.source_id, idx, self.variants)
+
+    def _play_context(self, season_no: int, episode_no: int) -> None:
+        if not self.detail:
             return
-        self.same_box.show()
-        self.same_head.set_text(
-            "播放源", f"{len(rows)} 个片源 · 切换保持当前季/集")
-        for item in rows:
-            current = item.source_id == (detail.source_id or self.source_id)
-            card = SourceChoice(item, current=current)
-            if not current:
-                card.clicked.connect(self._switch_variant)
-            self.same_flow.add(card)
+        hit = episode_at(self.detail, season_no, episode_no)
+        if hit is not None:
+            self._play_episode(hit[0])
 
     def invalidate_same_cache(self) -> None:
         self._same_cache.clear()
@@ -1333,8 +1471,7 @@ class DetailPage(QWidget):
             self.btn_copy_link.setToolTip("复制当前集链接")
         self._update_sel()
         if self.detail and btn.ep in self.detail.all_episodes:
-            self.playSeries.emit(self.detail, self.source_id,
-                                 self.detail.all_episodes.index(btn.ep), self.variants)
+            self._play_episode(btn.ep)
 
     def _toggle_all(self, value: bool) -> None:
         for b in self.ep_buttons:
@@ -1355,8 +1492,7 @@ class DetailPage(QWidget):
             return
         sel = self._selected()
         target = sel[0] if sel else self.ep_buttons[0]
-        idx = self.detail.all_episodes.index(target.ep) if target.ep in self.detail.all_episodes else 0
-        self.playSeries.emit(self.detail, self.source_id, idx, self.variants)
+        self._play_episode(target.ep)
 
     def _download_selected(self) -> None:
         if not self.detail:
@@ -1365,10 +1501,16 @@ class DetailPage(QWidget):
         if not sel:
             self.toast.emit("先选集再下载")
             return
-        eps = [b.ep for b in sel]
+        targets = [self._episode_context(b.ep) for b in sel]
+        groups = group_by_source(list(self._known.values()) or [self.detail],
+                                 targets, self._quality)
+        if not groups:
+            groups = {self.source_id: [b.ep for b in sel]}
         # 不在界面线程解析地址：立即把任务放进下载队列，由下载线程解析。
-        self.downloadEpisodes.emit(self.source_id, eps, self.detail.title)
-        self.toast.emit(f"已加入 {len(eps)} 个下载任务")
+        # 同一集可能按画质落到不同源，所以按源分组各发一次。
+        for sid, eps in groups.items():
+            self.downloadEpisodes.emit(sid, eps, self.detail.title)
+        self.toast.emit(f"已加入 {len(sel)} 个下载任务")
 
 
 class DownloadsPage(QWidget):

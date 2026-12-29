@@ -7,7 +7,7 @@ description: 操作、启动、排障或继续开发“聚合影库（youzi-dl�
 
 # 聚合影库
 
-原生 PySide6 桌面客户端。**路径约定**：仓库默认放在 `D:\tools\youzi-dl`，这只是默认值；克隆到任意目录都可用，下文出现该路径时按“本机实际仓库根目录”替换即可。数据目录默认跟随 exe/仓库根目录，可用环境变量 `JUHE_DATA_DIR` 覆盖。当前版本 `4.3.0`（4.2.x 的错误出口、真实分页、片库状态、播放失败换源与片源六阶段体检继续保留；4.3.0 修复发现页作品卡点击链与详情页播放入口）。
+原生 PySide6 桌面客户端。**路径约定**：仓库默认放在 `D:\tools\youzi-dl`，这只是默认值；克隆到任意目录都可用，下文出现该路径时按“本机实际仓库根目录”替换即可。数据目录默认跟随 exe/仓库根目录，可用环境变量 `JUHE_DATA_DIR` 覆盖。当前版本 `4.4.0`（4.2.x 的错误出口、真实分页、片库状态、播放失败换源与片源六阶段体检继续保留；4.3.0 修复发现页作品卡点击链与详情页播放入口；4.4.0 详情页去掉播放源列表，只按全部源的最大集数展示，播放和下载逐集自动选最高清晰度源，换源只在播放页）。
 
 **没有 `scripts/juhe_cli.py`，也没有 `juhe` 命令行入口。** 不要再调用不存在的 CLI；需要无界面验证时，用固定 Python 直接跑下面的 API 片段，GUI 用现有快捷方式或 `pythonw juhe_app.py`。
 
@@ -49,7 +49,7 @@ spec = c.resolve("youzi", detail.seasons[0].episodes[0])  # m3u8/mp4 直链
 
 - 发现页和搜索按“作品”收敛：`CatalogService.discover_works()/search_works()` 用 `_WorkStream` 把多个源的目录流交叉合并，同一部剧只出一张卡，卡片右上角标 `N 源`。旧 `discover_all()/search_all()` 仍保留给详情跨源、播放器备用源和体检使用。
 - 作品身份优先用内容图谱 `ContentStore.match_title()` 得到 `w{work_id}`，没有图谱时退回规范标题 `t{normalize_title}`；不做低置信度强行合并，不把不同季/不同版本并成一部。
-- 卡片默认源按集数降序选最完整的一个，`CatalogItem.variants` 携带全部源；详情页「播放源」区块可切换，切源保持当前季/集；播放页顶部源下拉常驻，切源保留播放进度，开播 15 秒内失败会自动尝试下一个未试过的源。
+- 卡片默认源按集数降序选最完整的一个，`CatalogItem.variants` 携带全部源；详情页不渲染「播放源」列表，打开时后台汇总同剧全部源，只按最大集数展示「共 N 集」；播放/下载逐集自动选“包含该集且画质最高”的源，换源只在播放页的源下拉里做；播放页源下拉常驻，切源保留播放进度，开播 15 秒内失败会自动尝试下一个未试过的源。
 - 聚合分页按页去重，前一页出现过的作品不会在下一页重复；聚合时总页数未知，页脚只显示“第 N 页 · 本页 M 部”，不显示虚假的 `/ 84 页`。
 - 发现页作品区高度必须按列数显式计算（`_fit_work_flow()`，卡片高约 245），不能依赖 `FlowLayout.heightForWidth` 在真实卡片 `sizeHint` 下的返回值，否则只会渲染第一行。
 - 作品卡 `PosterCard` 必须是 `QAbstractButton`：`setText`/`setAccessibleName` 用作品名，AX 角色才是带名称的 Button；封面、标题、副标题全部 `WA_TransparentForMouseEvents`，整卡任意位置单击都发 `activated`。不要退回 `QFrame + QLabel`，否则 QLabel 会抢走点击、AX 里也不是 Button。Tab 聚焦后 Enter 由 `keyPressEvent` 显式触发 `click()`。
@@ -93,12 +93,16 @@ spec = c.resolve("youzi", detail.seasons[0].episodes[0])  # m3u8/mp4 直链
 
 ## 跨源同剧
 
-- 详情页在信息区下方显示「同剧片源」：先 `ContentStore.bind_detail()` 把当前详情挂到 `work_id`，再按 `match_title`/别名/0.94 以上近似候选在全片源搜索；拉取目标详情后 `bind_detail(..., work_id, confidence)` 记录别名和来源，最多 8 个源。
+- 详情页不再把同剧片源渲染成卡片或列表。打开时先用 `ContentStore.bind_detail()` 把当前详情挂到 `work_id`，预加载 `CatalogItem.variants` 里的全部源，再按 `match_title`/别名/0.94 以上近似候选在后台补齐全片源；拉取目标详情后 `bind_detail(..., work_id, confidence)` 记录别名和来源，最多 8 个源。所有源只参与集数与画质决策，不出现在详情页 UI。
+- 详情页集数以全部已知源的最大值为准（`pick_primary()`）：集数多的源做展示源，集数相同再比画质，保证一进详情就是“共 N 集”，不会先显示 2 集、切源后才变 3 集。页面不提供切源入口，避免同一部剧按源重复出现。
+- 播放和下载都按“集”选源（`pick_episode_source()`）：在确实包含该季/该集的源里，优先未锁定、画质最高；画质相同再选集数多的。某集只存在于低画质源时自动回退到有该集的源，所以“详情显示最大集数”和“默认最高清晰度”可以同时成立。
+- 画质优先用 `CatalogService.resolve()` 返回的 `PlaySpec.quality`（`1080P`、`1080x1920`、`4K` 等按短边像素比较），`PlaySpec.quality` 为空时退回详情 `meta` 里的分辨率标记，仍未知按 0 处理，不假装知道清晰度。按 `(normalize_title, source_id)` 缓存，避免每集重复解析。
+- 下载选中多集时用 `group_by_source()` 按最终源分组，再按 `source_id` 分别发 `downloadEpisodes`；每一集走它自己的最高画质源，但仍然是“点下载立即入队，解析在线程内完成”。
+- 换源只保留在播放页：详情页用 `_rebuild_variants()` 把全部已加载源重建为 `CatalogItem` 交给播放器，播放页顶部源下拉可手动换源并保持进度。详情页不再有 `prefer=(season_no, episode_no)` 的切源路径。
 - 标题别名按来源记录，标点/全半角/“第二季”等差异可归并；近似候选只用于同一部剧的确认，不能把 0.8 左右的相似标题直接合并。需要合并/拆分时调用 `ContentStore.merge_works()`，并按 work_id 迁移 `progress`。
-- 切换用 `DetailPage.open(..., prefer=(season_no, episode_no))` 保持当前季/集，只选中不自动播放；上下文优先级是当前选中集 → 最近未看完 → 当前季第 1 集。
-- 结果按 `work_id` 缓存在 `_same_cache`，`_same_gen` 丢弃过期回调；片源启停/增删必须调 `DetailPage.invalidate_same_cache()`。
-- 部分适配器的 `TitleDetail.source_id` 为空，搜索结果的 `src.id/src.name` 必须回填后再放进卡片，否则切源传空 id。
-- 同剧卡片文字同样支持拖选复制，未拖选单击要能触发切换；切换后滚动条复位到顶部。
+- 结果按 `work_id` 缓存在 `_same_cache`，`_same_gen` 丢弃过期回调；片源启停/增删必须调 `DetailPage.invalidate_same_cache()`。缓存命中时也要在后台补一次画质探测。
+- 部分适配器的 `TitleDetail.source_id` 为空，搜索结果的 `src.id/src.name` 必须回填后再放进 `_known`，否则播放/下载会传空 id。
+- 详情页不再显示同剧源卡片，因此也不存在“卡片文字拖选复制/单击切换”的交互；复制链接仍按当前选中集 → 当前季 → 作品详情页的优先级取公开 URL。
 
 ## 片库剧集化与追更管家联动
 
