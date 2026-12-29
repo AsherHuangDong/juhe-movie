@@ -1690,31 +1690,30 @@ class LibraryPage(QWidget):
         tools.addWidget(self.filter)
         self.btn_play = primary("播放")
         self.btn_play.clicked.connect(self._play_selected)
-        self.btn_folder = ghost("打开所在文件夹")
-        self.btn_folder.clicked.connect(self._open_folder)
         self.btn_refresh = ghost("刷新")
         self.btn_refresh.clicked.connect(self.reload)
         self.btn_health = ghost("片库健康")
         self.btn_health.clicked.connect(self._open_health)
         self.btn_updater = ghost("打开追更管家")
         self.btn_updater.clicked.connect(self._open_updater)
-        for w in (self.btn_play, self.btn_folder, self.btn_refresh,
-                  self.btn_health, self.btn_updater):
+        for w in (self.btn_play, self.btn_refresh, self.btn_health, self.btn_updater):
             tools.addWidget(w)
         tools.addStretch(1)
         root.addLayout(tools)
 
-        self.table = QTableWidget(0, 8)
+        self.table = QTableWidget(0, 9)
         self.table.setHorizontalHeaderLabels(
-            ["作品", "季", "本地最新", "源最新", "文件 / 大小", "来源", "更新时间", "状态"])
+            ["作品", "季", "本地最新", "源最新", "文件 / 大小", "来源", "更新时间", "状态", "操作"])
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setShowGrid(False)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.setProperty("ownContextMenu", True)
         self.table.customContextMenuRequested.connect(self._menu)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        for i, wdt in ((1, 62), (2, 78), (3, 70), (4, 145), (5, 130), (6, 152), (7, 86)):
+        for i, wdt in ((1, 62), (2, 78), (3, 70), (4, 145), (5, 130), (6, 152),
+                       (7, 86), (8, 112)):
             self.table.setColumnWidth(i, wdt)
         self.table.doubleClicked.connect(self._play_selected)
         self.table.cellClicked.connect(self._on_cell_clicked)
@@ -1860,8 +1859,37 @@ class LibraryPage(QWidget):
             elif status == "已最新":
                 st.setToolTip("本地 1..N 连续，且源最新不少于本地。")
             self.table.setItem(r, 7, st)
+            self.table.setCellWidget(r, 8, self._folder_cell(row))
         total = sum(float(r.get("size") or 0) for r in self.view)
         self.count.setText(f"{len(self.view)} 部 · {human_size(total)}")
+
+    def _folder_cell(self, row: dict) -> QWidget:
+        """每行一个“打开文件夹”动作，避免先选中再找顶部按钮。"""
+        holder = QWidget()
+        lay = QHBoxLayout(holder)
+        lay.setContentsMargins(2, 2, 2, 2)
+        btn = ghost("打开文件夹")
+        btn.setFixedHeight(26)
+        btn.setStyleSheet("font-size:12px; padding:0 8px;")
+        path = str(row.get("path") or "")
+        folder = os.path.dirname(path) if path else ""
+        btn.setToolTip(f"打开所在文件夹：{folder}" if folder else "本地文件不存在")
+        btn.setAccessibleName(f"打开 {row.get('title') or '作品'} 所在文件夹")
+        btn.setEnabled(bool(folder))
+        btn.clicked.connect(lambda _=False, item=row: self._open_folder_for(item))
+        lay.addWidget(btn)
+        return holder
+
+    def _open_folder_for(self, row: dict) -> None:
+        path = str(row.get("path") or "")
+        if not path:
+            self.toast.emit("本地文件不存在，可能已被移动或删除")
+            return
+        folder = os.path.dirname(path)
+        if not os.path.isdir(folder):
+            self.toast.emit("所在文件夹不存在，可能已被移动或删除")
+            return
+        os.startfile(folder)  # noqa: S606
 
     def _selected_row(self) -> Optional[dict]:
         idx = self.table.selectionModel().selectedRows()
@@ -1899,8 +1927,8 @@ class LibraryPage(QWidget):
 
     def _open_folder(self) -> None:
         row = self._selected_row()
-        if row and row.get("path"):
-            os.startfile(os.path.dirname(str(row["path"])))  # noqa: S606
+        if row:
+            self._open_folder_for(row)
 
     def _delete(self) -> None:
         row = self._selected_row()
@@ -1940,9 +1968,11 @@ class LibraryPage(QWidget):
             self.toast.emit(f"打开追更管家失败：{exc}")
 
     def _menu(self, pos) -> None:
-        row = self._selected_row()
-        if not row:
+        index = self.table.indexAt(pos)
+        if not index.isValid() or not 0 <= index.row() < len(self.view):
             return
+        self.table.selectRow(index.row())
+        row = self.view[index.row()]
         menu = QMenu(self)
         act_play = menu.addAction("播放" + ("成片" if any(
             f.get("role") == "merged" for f in (row.get("files") or [])) else "最新集"))

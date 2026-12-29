@@ -212,6 +212,9 @@ class TextCopyFilter(QObject):
                 return self._label_menu(obj, event, actions)
             view = _view_of(obj)
             if view is not None:
+                if bool(view.property("ownContextMenu")):
+                    # 页面自己有右键菜单（如片库的行操作），交给它处理
+                    return False
                 return self._view_menu(view, event)
             if isinstance(obj, QHeaderView):
                 text = _header_text(obj, event)

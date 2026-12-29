@@ -77,6 +77,15 @@ class Sidebar(QFrame):
         self.buttons["discover"].setChecked(True)
 
 
+def player_back_target(origin: str, has_detail: bool) -> str:
+    """播放器返回哪个页面：从片库播的必须回片库，不能落回上一次的在线详情。"""
+    if origin == "library":
+        return "library"
+    if origin == "detail" and has_detail:
+        return "detail"
+    return "discover"
+
+
 class MainWindow(QMainWindow):
     def __init__(self, settings: Optional[Settings] = None) -> None:
         super().__init__()
@@ -150,6 +159,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("就绪")
 
         self._current_route = "discover"
+        self._player_origin = "discover"
         self._last_detail: Optional[tuple] = None
         QTimer.singleShot(0, lambda: self.discover.reload(1))
         self._refresh_timer = QTimer(self)
@@ -214,6 +224,7 @@ class MainWindow(QMainWindow):
             self.detail.show_detail(d, source_id, detail_url)  # type: ignore[arg-type]
             self.player.play_series(d, source_id, idx,  # type: ignore[arg-type]
                                     resume_ms=max(0, int(position_ms)) or None)
+            self._player_origin = "discover"
             self._go(self.player, "player")
 
         def bad(msg: str) -> None:
@@ -225,6 +236,7 @@ class MainWindow(QMainWindow):
                      variants: object = None) -> None:
         self.player.play_series(detail, source_id, index,  # type: ignore[arg-type]
                                 variants=list(variants or []))
+        self._player_origin = "detail"
         self._go(self.player, "player")
 
     def _set_player_fullscreen(self, on: bool) -> None:
@@ -248,9 +260,14 @@ class MainWindow(QMainWindow):
         if self.player.is_fullscreen():
             self._set_player_fullscreen(False)
             return
-        self.discover.reload_history()
+        origin = self._player_origin
         self.player.stop()
-        if self.detail.detail:
+        target = player_back_target(origin, bool(self.detail.detail))
+        if target == "library":
+            self._go(self.library, "library")  # _go 内会刷新片库
+            return
+        self.discover.reload_history()
+        if target == "detail":
             self.detail.refresh()
             self._go(self.detail, "detail")
         else:
@@ -259,12 +276,14 @@ class MainWindow(QMainWindow):
     def _play_file(self, path: str) -> None:
         spec = PlaySpec(kind="direct", url=path, title=os.path.basename(path))
         self.player.play_direct(spec, os.path.basename(path))
+        self._player_origin = "library"
         self._go(self.player, "player")
 
     def _play_link(self, url: str) -> None:
         spec = PlaySpec(kind="hls" if ".m3u8" in url or ".m3u" in url else "direct",
                         url=url, headers={"User-Agent": UA})
         self.player.play_direct(spec, url.rsplit("/", 1)[-1] or "在线视频")
+        self._player_origin = "discover"
         self._go(self.player, "player")
 
     # ------------------------------------------------------------- 下载
