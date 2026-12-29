@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from typing import Optional
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap)
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-                               QSizePolicy, QToolButton, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractButton, QFrame, QHBoxLayout, QLabel, QLineEdit,
+                               QPushButton, QSizePolicy, QToolButton, QVBoxLayout, QWidget)
 
 from . import images
 from .theme import C
@@ -104,15 +104,26 @@ class CoverLabel(QWidget):
         p.end()
 
 
-class PosterCard(QFrame):
-    clicked = Signal(object)
+class PosterCard(QAbstractButton):
+    """作品卡：整卡一个 Button。
+
+    无障碍树里必须是带作品名的 Button；鼠标点在封面、标题、标签任意位置都由卡片本身
+    接收，不再让 QLabel 的文本选择吞掉点击。Tab 可聚焦，Enter/空格进详情。
+    """
+
+    activated = Signal(object)
 
     def __init__(self, item, card_w: int = 152, cover_bytes=None, parent=None) -> None:
         super().__init__(parent)
         self.item = item
         self.setObjectName("Card")
-        self.setFixedWidth(card_w)
+        self.setText(item.title or "未命名")
+        self.setAccessibleName(item.title or "未命名")
+        self.setAccessibleDescription(item.sub or item.source_name or "")
+        self.setFocusPolicy(Qt.StrongFocus)
         self.setCursor(Qt.PointingHandCursor)
+        self.setAttribute(Qt.WA_Hover, True)
+        self.setFixedWidth(card_w)
         self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         if getattr(item, "url", ""):
             self.setProperty("copyLink", item.url)
@@ -133,9 +144,11 @@ class PosterCard(QFrame):
                 "border-radius:6px; padding:1px 6px; font-size:10px; font-weight:600;")
             badge.adjustSize()
             badge.move(max(4, self.cover.width() - badge.width() - 6), 6)
+            badge.setAttribute(Qt.WA_TransparentForMouseEvents, True)
             badge.raise_()
 
         title = QLabel(item.title or "未命名")
+        self.title_label = title
         title.setWordWrap(False)
         title.setFixedHeight(20)
         title.setStyleSheet(f"color:{C['text']}; font-size:12px; font-weight:600;")
@@ -146,55 +159,63 @@ class PosterCard(QFrame):
         lay.addWidget(title)
 
         sub = QLabel(item.sub or item.source_name or "")
+        self.sub_label = sub
         sub.setStyleSheet(f"color:{C['text_mute']}; font-size:11px;")
         sub.setProperty("copyText", item.sub or item.source_name or "")
         fm2 = sub.fontMetrics()
         sub.setText(fm2.elidedText(item.sub or item.source_name or "", Qt.ElideRight, card_w - 22))
         lay.addWidget(sub)
 
-        # 文案可以拖选；单击未选中的文字仍然按原来的整卡点击处理。
-        self._text_labels = (title, sub)
-        self._text_press = None
-        self._text_drag = False
-        self._suppress_card_click = False
-        for lbl in self._text_labels:
-            lbl.installEventFilter(self)
+        # 整卡是按钮：子控件全部让出鼠标，任何位置都落到 Button 自己。
+        for child in (self.cover, title, sub):
+            child.setAttribute(Qt.WA_TransparentForMouseEvents, True)
 
-    def eventFilter(self, obj, ev) -> bool:  # noqa: N802
-        if obj in getattr(self, "_text_labels", ()):
-            if ev.type() == QEvent.MouseButtonPress and ev.button() == Qt.LeftButton:
-                self._text_press = ev.position()
-                self._text_drag = False
-                self._suppress_card_click = False
-            elif ev.type() == QEvent.MouseMove and self._text_press is not None:
-                if (ev.position() - self._text_press).manhattanLength() > 4:
-                    self._text_drag = True
-                    self._suppress_card_click = True
-            elif ev.type() == QEvent.MouseButtonRelease and ev.button() == Qt.LeftButton:
-                dragged = self._text_drag
-                self._text_press = None
-                self._text_drag = False
-                if dragged:
-                    QTimer.singleShot(0, self._clear_suppress)
-                elif not obj.hasSelectedText():
-                    self.clicked.emit(self.item)
-                    return True
-        return super().eventFilter(obj, ev)
+        lay.activate()
+        self.setFixedHeight(max(220, lay.sizeHint().height()))
+        self.clicked.connect(lambda _checked=False: self.activated.emit(self.item))
 
-    def _clear_suppress(self) -> None:
-        self._suppress_card_click = False
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(self.width(), self.height())
 
-    def mousePressEvent(self, ev) -> None:  # noqa: N802
-        self._suppress_card_click = False
-        super().mousePressEvent(ev)
+    def paintEvent(self, _ev) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        bg = QColor(C["accent_soft"] if self.isDown() else
+                    (C["panel_hi"] if self.underMouse() else C["panel"]))
+        border = QColor(C["accent"] if (self.underMouse() or self.hasFocus()) else C["line"])
+        p.setBrush(bg)
+        p.setPen(QPen(border, 1))
+        p.drawRoundedRect(rect, 10, 10)
+        if self.hasFocus():
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor(C["accent_hi"]), 2))
+            p.drawRoundedRect(rect.adjusted(2, 2, -2, -2), 8, 8)
+        p.end()
 
-    def mouseReleaseEvent(self, ev) -> None:  # noqa: N802
-        if self._suppress_card_click:
-            self._suppress_card_click = False
+    def keyPressEvent(self, ev) -> None:  # noqa: N802
+        if ev.key() in (Qt.Key_Return, Qt.Key_Enter):
+            self.click()
+            ev.accept()
             return
-        if ev.button() == Qt.LeftButton and self.rect().contains(ev.position().toPoint()):
-            self.clicked.emit(self.item)
-        super().mouseReleaseEvent(ev)
+        super().keyPressEvent(ev)
+
+    def enterEvent(self, ev) -> None:  # noqa: N802
+        self.update()
+        super().enterEvent(ev)
+
+    def leaveEvent(self, ev) -> None:  # noqa: N802
+        self.update()
+        super().leaveEvent(ev)
+
+    def focusInEvent(self, ev) -> None:  # noqa: N802
+        self.update()
+        super().focusInEvent(ev)
+
+    def focusOutEvent(self, ev) -> None:  # noqa: N802
+        self.update()
+        super().focusOutEvent(ev)
+
 
 
 class SectionHeader(QWidget):

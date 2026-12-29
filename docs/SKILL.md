@@ -7,7 +7,7 @@ description: 操作、启动、排障或继续开发“聚合影库（youzi-dl�
 
 # 聚合影库
 
-原生 PySide6 桌面客户端。**路径约定**：仓库默认放在 `D:\tools\youzi-dl`，这只是默认值；克隆到任意目录都可用，下文出现该路径时按“本机实际仓库根目录”替换即可。数据目录默认跟随 exe/仓库根目录，可用环境变量 `JUHE_DATA_DIR` 覆盖。当前版本 `4.2.1`（4.2.0 体验评审修复 + 4.2.1 单文件分发与文档收敛：错误出口、分页真实总数、片库状态、播放失败换源、片源分项体检）。
+原生 PySide6 桌面客户端。**路径约定**：仓库默认放在 `D:\tools\youzi-dl`，这只是默认值；克隆到任意目录都可用，下文出现该路径时按“本机实际仓库根目录”替换即可。数据目录默认跟随 exe/仓库根目录，可用环境变量 `JUHE_DATA_DIR` 覆盖。当前版本 `4.3.0`（4.2.x 的错误出口、真实分页、片库状态、播放失败换源与片源六阶段体检继续保留；4.3.0 修复发现页作品卡点击链与详情页播放入口）。
 
 **没有 `scripts/juhe_cli.py`，也没有 `juhe` 命令行入口。** 不要再调用不存在的 CLI；需要无界面验证时，用固定 Python 直接跑下面的 API 片段，GUI 用现有快捷方式或 `pythonw juhe_app.py`。
 
@@ -51,7 +51,8 @@ spec = c.resolve("youzi", detail.seasons[0].episodes[0])  # m3u8/mp4 直链
 - 作品身份优先用内容图谱 `ContentStore.match_title()` 得到 `w{work_id}`，没有图谱时退回规范标题 `t{normalize_title}`；不做低置信度强行合并，不把不同季/不同版本并成一部。
 - 卡片默认源按集数降序选最完整的一个，`CatalogItem.variants` 携带全部源；详情页「播放源」区块可切换，切源保持当前季/集；播放页顶部源下拉常驻，切源保留播放进度，开播 15 秒内失败会自动尝试下一个未试过的源。
 - 聚合分页按页去重，前一页出现过的作品不会在下一页重复；聚合时总页数未知，页脚只显示“第 N 页 · 本页 M 部”，不显示虚假的 `/ 84 页`。
-- 发现页作品区高度必须按列数显式计算（`_fit_work_flow()`，卡片高约 252），不能依赖 `FlowLayout.heightForWidth` 在真实卡片 `sizeHint` 下的返回值，否则只会渲染第一行。
+- 发现页作品区高度必须按列数显式计算（`_fit_work_flow()`，卡片高约 245），不能依赖 `FlowLayout.heightForWidth` 在真实卡片 `sizeHint` 下的返回值，否则只会渲染第一行。
+- 作品卡 `PosterCard` 必须是 `QAbstractButton`：`setText`/`setAccessibleName` 用作品名，AX 角色才是带名称的 Button；封面、标题、副标题全部 `WA_TransparentForMouseEvents`，整卡任意位置单击都发 `activated`。不要退回 `QFrame + QLabel`，否则 QLabel 会抢走点击、AX 里也不是 Button。Tab 聚焦后 Enter 由 `keyPressEvent` 显式触发 `click()`。
 
 ## 发现页分页与错误出口
 
