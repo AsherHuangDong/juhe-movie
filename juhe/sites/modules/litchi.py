@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 import re
+import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import urljoin
 
@@ -53,7 +54,7 @@ class LitchiAdapter(Adapter):
     def _api(self, path: str, params: Optional[dict] = None,
              referer: str = "") -> Any:
         url = self.source.base.rstrip("/") + self.API + path
-        r = requests.get(url, params=params, headers=self._headers(referer), timeout=30)
+        r = self._get(url, params=params, referer=referer)
         if r.status_code >= 400:
             raise RuntimeError(f"接口 HTTP {r.status_code}：{r.text[:120]}")
         try:
@@ -66,6 +67,31 @@ class LitchiAdapter(Adapter):
             msg = str(payload.get("message") or "接口返回失败")
             raise RuntimeError(msg)
         return payload.get("data")
+
+    def _get(self, url: str, params: Optional[dict] = None,
+             referer: str = "", attempts: int = 3):
+        """带重试的 GET：TLS 被中途掐断（SSL EOF）、连接被重置、5xx 都值得再试一次。
+
+        v4.4.0 起：契约体检里详情环节偶发 `SSLError UNEXPECTED_EOF_WHILE_READING`，
+        同一地址手动再打就是 200——纯瞬时问题，不该让整部剧的详情直接判死。
+        """
+        last: Optional[Exception] = None
+        for i in range(max(1, attempts)):
+            try:
+                r = requests.get(url, params=params, headers=self._headers(referer), timeout=30)
+                if r.status_code >= 500 or r.status_code == 429:
+                    last = RuntimeError(f"接口 HTTP {r.status_code}")
+                    if i + 1 < attempts:
+                        time.sleep(0.6 * (i + 1))
+                        continue
+                    return r
+                return r
+            except requests.RequestException as exc:
+                last = exc
+                if i + 1 < attempts:
+                    time.sleep(0.6 * (i + 1))
+                    continue
+        raise RuntimeError(f"接口请求失败（已试 {attempts} 次）：{type(last).__name__}: {last}")
 
     def _page_items(self, data: Any, page: int) -> tuple[List[dict], int, int]:
         """兼容目录/搜索两种 page 结构，返回 (items, total, size)。"""
