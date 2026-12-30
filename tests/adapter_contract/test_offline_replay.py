@@ -104,10 +104,19 @@ class OfflineReplayTest(unittest.TestCase):
             row = health.probe_source(make_source(), deep=True)
         self.assertFalse(row["ok"])
         cover = row["stages"]["cover"]
-        self.assertEqual(cover["errorClass"], "parse")
-        self.assertEqual(row["errorClass"], "parse", "行级分类应与失败环节一致")
+        # 合成的通用 RuntimeError 不含结构/网络/HTTP 特征，按兜底口径落 dependency。
+        self.assertEqual(cover["errorClass"], "dependency")
+        self.assertEqual(row["errorClass"], "dependency", "行级分类应与失败环节一致")
         self.assertEqual(row["stages"]["search"]["errorClass"], "",
                          "成功环节 errorClass 应为空串")
+
+    def test_adapter_exception_carries_error_class(self) -> None:
+        """适配器对外抛出的异常边界上必须挂同一套四类 errorClass。"""
+        adapter = FakeAdapter(make_source(), broken="detail")
+        with self.assertRaises(Exception) as ctx:
+            adapter.detail("https://fake.local/d/1")
+        self.assertIn(ctx.exception.errorClass, ERROR_CLASSES)
+        self.assertEqual(ctx.exception.errorClass, "dependency")
 
 
 if __name__ == "__main__":

@@ -21,6 +21,18 @@ from typing import Any, Dict, List, Optional
 
 ERROR_CLASSES = ("network", "http", "parse", "dependency")
 
+# 明确属于“页面 / 接口结构对不上”的异常类型名。
+_PARSE_EXC_NAMES = {
+    "KeyError", "IndexError", "AttributeError", "TypeError", "ValueError",
+    "JSONDecodeError", "json.decoder.JSONDecodeError",
+}
+
+_PARSE_KEYWORDS = (
+    "不是 json", "decode", "格式异常", "结构可能变了", "结构变了", "字段",
+    "为空", "返回为空", "空数据", "没有选集", "没有可播放", "播放地址",
+    "不是图片", "video_id", "videourl", "标题", "作品 id", "短剧 id", "剧集 id",
+)
+
 # 隐私 / 签名类查询参数：落盘样本前整体去掉，不写进仓库。
 _PRIVACY_QUERY_KEYS = {
     "token", "sign", "signature", "cookie", "session", "sid", "uid", "auth",
@@ -69,13 +81,15 @@ def _network_exception_types() -> tuple:
 def classify_error(exc: BaseException) -> str:
     """把一个异常归到 ``network / http / parse / dependency`` 之一。
 
-    判定顺序固定为 dependency → network → http → parse，每一步都可复核：
-    先看异常类型与消息关键词，兜底才落 parse，不会返回“未知”。
+    判定顺序固定为 dependency → network → http → parse → dependency 兜底：
+    先看异常类型与消息关键词；任何无法识别的异常一律落 ``dependency``，
+    不会返回“未知”。同一异常只命中首个匹配分类，四类互斥。
     """
     if isinstance(exc, (ImportError, ModuleNotFoundError)):
         return "dependency"
 
     name = type(exc).__name__
+    qualname = f"{type(exc).__module__}.{name}"
     text = str(exc) or ""
     low = text.lower()
 
@@ -106,8 +120,24 @@ def classify_error(exc: BaseException) -> str:
     if _HTTP_STATUS_RE.search(low) or any(k in low for k in _HTTP_KEYWORDS):
         return "http"
 
-    # parse：页面 / 接口结构对不上，兜底归类。
-    return "parse"
+    # parse：页面 / 接口结构、字段、JSON 解码对不上。
+    if name in _PARSE_EXC_NAMES or qualname in _PARSE_EXC_NAMES:
+        return "parse"
+    if any(k in low for k in _PARSE_KEYWORDS):
+        return "parse"
+
+    # 兜底：识别不出来的一律判 dependency，不留“未知”。
+    return "dependency"
+
+
+def ensure_classified(exc: BaseException) -> BaseException:
+    """给异常挂上 ``errorClass`` 分类；已有分类不覆盖。返回原异常对象。"""
+    if not hasattr(exc, "errorClass"):
+        try:
+            exc.errorClass = classify_error(exc)
+        except Exception:  # noqa: BLE001 分类本身出错也不能再抛
+            exc.errorClass = "dependency"
+    return exc
 
 
 # ---------------------------------------------------------------- 脱敏工具

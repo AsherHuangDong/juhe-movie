@@ -29,15 +29,15 @@ JSON Schema。只规定证据形态与分类口径，**不改变片源适配器�
 ### 1.2 错误分类 `errorClass`（互斥枚举）
 
 失败环节必须落且仅落一个分类，**不允许归为“未知”**。判定优先级固定为
-`dependency → network → http → parse`，先匹配异常类型，再匹配消息关键词，
-兜底为 `parse`：
+`dependency → network → http → parse → dependency 兜底`，先匹配异常类型，
+再匹配消息关键词；任何无法识别的异常一律落 `dependency`：
 
 | `errorClass` | 含义 | 判定口径（可复核） | 典型异常 / 消息特征 |
 | --- | --- | --- | --- |
 | `network` | 本机到站点连不通：DNS / 连接 / 超时 / 代理 / TLS 握手 | `ConnectionError`、`Timeout`、`SSLError`、`ProxyError`、`NameResolutionError`、`TimeoutError`、`socket.timeout`；或消息含 timeout / connection refused / connection reset / max retries exceeded / could not resolve host / getaddrinfo / EOF while reading / handshake 等 | `requests.exceptions.ConnectionError: Could not resolve host: …`；`[WinError 10054] 远程主机强迫关闭连接` |
 | `http` | 请求到达站点，返回非 2xx 状态码 | `requests.exceptions.HTTPError`；或消息含 `HTTP 4xx/5xx`、`status code`、forbidden、unauthorized、too many requests、bad gateway、service unavailable、upstream denied | `接口 HTTP 403：forbidden`；`媒体地址 HTTP 502：bad gateway` |
-| `parse` | 页面 / 接口结构对不上：选择器、正则、字段、JSON 解码失败，或内容为空 / 缺字段 | 不满足以上三类的其余异常：`KeyError`、`IndexError`、`AttributeError`、`TypeError`、`JSONDecodeError`、`ValueError`，以及“目录为空 / 没有选集 / 没有播放地址 / 封面不是图片”等结构类失败 | `KeyError: 'videoUrl'`；`Expecting value: line 1 column 1` |
-| `dependency` | 缺可选第三方库或缺外部工具，不是站点问题 | `ImportError` / `ModuleNotFoundError`；或消息含 no module named / cannot import name / ffmpeg / ffprobe / 可执行文件未找到 | `ModuleNotFoundError: No module named 'Crypto'` |
+| `parse` | 页面 / 接口结构对不上：选择器、正则、字段、JSON 解码失败，或内容为空 / 缺字段 | 异常类型为 `KeyError`、`IndexError`、`AttributeError`、`TypeError`、`JSONDecodeError`、`ValueError`，或消息含结构 / 字段 / 为空 / 选集 / 播放地址 / 图片等结构类特征 | `KeyError: 'videoUrl'`；`Expecting value: line 1 column 1` |
+| `dependency` | 缺可选第三方库或缺外部工具，不是站点问题；同时是所有无法识别异常的兜底分类 | `ImportError` / `ModuleNotFoundError`；或消息含 no module named / cannot import name / ffmpeg / ffprobe / 可执行文件未找到；其余识别不出的异常一律落这里 | `ModuleNotFoundError: No module named 'Crypto'` |
 
 边界规则：
 

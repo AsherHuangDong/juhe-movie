@@ -13,6 +13,7 @@ import sys
 from typing import Dict, List, Optional, Type
 
 from ..domain import CatalogItem, CatalogPage, Episode, PlaySpec, Source, TitleDetail
+from ..evidence import ensure_classified
 
 APP_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if APP_DIR not in sys.path:
@@ -48,9 +49,29 @@ class Adapter:
     supports_search = True
     supports_discover = True
 
+    # 对外公开的方法：这些方法抛出的异常在边界统一挂 errorClass，分类口径只走 evidence.classify_error。
+    _PUBLIC_METHODS = frozenset({
+        "discover", "search", "detail", "resolve", "fetch_cover",
+        "contract", "probe_keyword",
+    })
+
     def __init__(self, source: Source) -> None:
         self.source = source
         self.settings = None  # 由 CatalogService 注入（可选）
+
+    def __getattribute__(self, name: str):
+        attr = object.__getattribute__(self, name)
+        if name not in Adapter._PUBLIC_METHODS or not callable(attr):
+            return attr
+
+        def _classified(*args, **kwargs):
+            try:
+                return attr(*args, **kwargs)
+            except Exception as exc:  # noqa: BLE001 边界统一挂分类后原样抛回
+                ensure_classified(exc)
+                raise
+
+        return _classified
 
     # ---- 契约 ----
     def discover(self, sort: str = "updated", page: int = 1) -> CatalogPage:

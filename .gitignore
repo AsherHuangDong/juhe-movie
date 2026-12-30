@@ -30,3 +30,4 @@ venv/
 dist/
 build/
 release/
+scripts/contract-reports/

@@ -77,7 +77,7 @@ def _run_stage(stages: Dict[str, dict], name: str,
     except Exception as exc:  # noqa: BLE001
         row["ok"] = False
         row["error"] = f"{type(exc).__name__}: {exc}"[:300]
-        row["errorClass"] = classify_error(exc)
+        row["errorClass"] = getattr(exc, "errorClass", "") or classify_error(exc)
     row["ms"] = int((time.time() - started) * 1000)
     stages[name] = row
     return row
