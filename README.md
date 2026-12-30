@@ -1,14 +1,13 @@
-# 聚合影库 4.4.3 · Windows 原生桌面客户端
+# 聚合影库 4.4.6 · Windows 原生桌面客户端
 
 聚合影库是一个把多个短剧片源收敛成“一部剧一张卡”的 Windows 桌面客户端。界面用
 PySide6/Qt6 原生控件，播放器是 `QMediaPlayer + QVideoSink + QPainter` 自绘画布，
 不套网页容器，不依赖 Electron、pywebview 或本地网页服务。
 
-当前版本：**4.4.3**（2026-12-29）。本版修正片库两处交互：从片库打开的本地视频，
-播放器“返回”现在直接回片库列表，不再落回上一次浏览的在线详情页；“打开所在文件夹”
-保留在每一行的右键菜单里，右键按鼠标所在行生效，不再额外占用一列。4.4.1 的换源
-续播、4.4.0 的详情页收敛（只显示全部源的最大集数，播放/下载逐集选最高清晰度，
-换源只在播放页）和 4.3.0 的作品卡点击链都保持不变。
+当前版本：**4.4.6**（2026-12-31）。本版是发布回归版：重新打包 Windows x64 单文件
+exe，核对版本资源与 git 标签一致，并在空数据目录冷启动、现有片库数据复制到临时目录
+后复核条数与抽检播放。4.4.0 的详情页收敛、4.4.1 换源续播、4.4.3 作品卡点击链和
+4.4.5 的错误分类口径保持不变。
 
 > 维护者文档：[docs/SKILL.md](docs/SKILL.md) —— `juhe-movie` 本地技能文档的仓库同步副本，包含片源适配、播放/下载链路、排障与发版约束。
 
@@ -19,7 +18,7 @@ PySide6/Qt6 原生控件，播放器是 `QMediaPlayer + QVideoSink + QPainter` �
 普通用户只需要 Release 里的单文件 exe，不需要安装 Python。
 
 ```powershell
-$Version = "4.4.3"
+$Version = "4.4.6"
 $Base = "https://github.com/AsherHuangDong/juhe-movie/releases/download/v$Version"
 $Exe = "juhe-movie-$Version-win64.exe"
 
@@ -36,10 +35,10 @@ Release 同时提供：
 
 | 资产 | 用途 |
 | --- | --- |
-| `juhe-movie-4.4.3-win64.exe` | 单文件版，下载后双击即用 |
-| `juhe-movie-4.4.3-win64.exe.sha256` | 单文件版 SHA256 |
-| `juhe-movie-4.4.3-win64.zip` | 便携目录版，解压后双击 `聚合影库.exe` |
-| `juhe-movie-4.4.3-win64.zip.sha256` | 便携目录版 SHA256 |
+| `juhe-movie-4.4.6-win64.exe` | 单文件版，下载后双击即用 |
+| `juhe-movie-4.4.6-win64.exe.sha256` | 单文件版 SHA256 |
+| `juhe-movie-4.4.6-win64.zip` | 便携目录版，解压后双击 `聚合影库.exe` |
+| `juhe-movie-4.4.6-win64.zip.sha256` | 便携目录版 SHA256 |
 
 > 单文件版首次启动会先解包到系统临时目录，可能比目录版慢几秒；设置、历史、
 > 内容库、片源体检和下载任务仍写在 **exe 所在目录**，不会写进临时解包目录。
@@ -74,7 +73,7 @@ ffprobe -version
 
 ### A. 直接运行 Release 的 exe（推荐）
 
-1. 按上面的“下载与校验”拿到 `juhe-movie-4.4.3-win64.exe`。
+1. 按上面的“下载与校验”拿到 `juhe-movie-4.4.6-win64.exe`。
 2. 把它放进一个有写入权限的目录，例如 `D:\Apps\juhe-movie\`。
 3. 双击 exe。
 4. 第一次启动会在同目录生成 `juhe_settings.json`、`juhe_history.db`、
@@ -121,8 +120,8 @@ pwsh -File .\scripts\build.ps1 -Python .\.venv-build\Scripts\python.exe
 1. `compileall` + 全量单元测试；
 2. PyInstaller 目录版，并运行 `聚合影库.exe --self-test`；
 3. PyInstaller 单文件版，并在临时目录运行 `juhe-movie.exe --self-test`；
-4. 产出 `release\juhe-movie-4.4.3-win64.exe`、`.exe.sha256`、
-   `release\juhe-movie-4.4.3-win64.zip`、`.zip.sha256`。
+4. 产出 `release\juhe-movie-4.4.6-win64.exe`、`.exe.sha256`、
+   `release\juhe-movie-4.4.6-win64.zip`、`.zip.sha256`。
 
 单文件构建配置在 `juhe_onefile.spec`，目录版配置在 `juhe.spec`。
 
@@ -176,7 +175,7 @@ pwsh -File .\scripts\build.ps1 -Python .\.venv-build\Scripts\python.exe
 ### 2. 提示缺少 DLL、Qt 插件或 `_internal`
 
 说明拿到的是目录版的 exe，却被单独复制了出来。目录版必须保留整个文件夹；
-想只拿一个文件，请下载 `juhe-movie-4.4.3-win64.exe` 单文件版。
+想只拿一个文件，请下载 `juhe-movie-4.4.6-win64.exe` 单文件版。
 
 ### 3. 搜索或播放失败，界面只显示一句话
 
@@ -291,7 +290,7 @@ ui ──► catalog ──► sources（适配器）──► net（HTTP / HLS 
 
 ## 八、版本与许可
 
-当前版本 **4.4.5**，发布于 2026-12-31。历史版本与资产见
+当前版本 **4.4.6**，发布于 2026-12-31。历史版本与资产见
 [GitHub Releases](https://github.com/AsherHuangDong/juhe-movie/releases)。
 
 本仓库未采用 OSI 开源许可证。源码公开仅供学习参考；个人可在本地安装和使用，
