@@ -173,5 +173,60 @@ class R8UiRegressionTest(unittest.TestCase):
         app.processEvents()
 
 
+class R9PlayerFailureActionTest(unittest.TestCase):
+    def test_failure_notice_primary_action_is_clickable_switch_source(self) -> None:
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QApplication, QPushButton
+
+        app = QApplication.instance() or QApplication([])
+        from juhe.ui.player import PlayerNotice, PlayerPage
+
+        notice = PlayerNotice()
+        notice.set_message("旧失败", "旧卡片", "", "")
+        notice.add_action("过期入口", lambda: None)
+        notice.show()
+        clicked = []
+        hint = QPushButton()
+        retry = QPushButton()
+        fake = SimpleNamespace(
+            notice=notice,
+            player=SimpleNamespace(position=lambda: 0),
+            detail=SimpleNamespace(title="失败换源测试剧"),
+            source_id="fake-a",
+            index=0,
+            line=0,
+            variants=[SimpleNamespace(source_id="fake-a", source_name="片源 A", url="x")],
+            hint=hint,
+            retry=retry,
+            spec=None,
+            _auto_tried=set(),
+            _auto_switch_done=False,
+            _switch_first_alt=lambda: clicked.append("switch"),
+            _load=lambda _i: None,
+            _switch_line=lambda _i: None,
+            _layout_overlays=lambda: None,
+            _sync_center=lambda: None,
+            _list_alternate_sources=lambda: None,
+        )
+        with patch.object(applog, "LOG_FILE", os.path.join(tempfile.gettempdir(), "r9-ui.log")):
+            PlayerPage._show_play_error(fake, "这集暂时放不出来", "模拟 HTTP 403", 0)
+        app.processEvents()
+
+        buttons = [b for b in notice.findChildren(QPushButton) if b.isVisible()]
+        labels = [b.text() for b in buttons]
+        self.assertIn("换源播放", labels)
+        self.assertIn("重新解析", labels)
+        self.assertNotIn("过期入口", labels, "重新显示失败卡片时不能残留旧按钮")
+        primary = next(b for b in buttons if b.text() == "换源播放")
+        self.assertTrue(primary.isEnabled())
+        QTest.mouseClick(primary, Qt.LeftButton)
+        self.assertEqual(clicked, ["switch"])
+        notice.deleteLater()
+        hint.deleteLater()
+        retry.deleteLater()
+        app.processEvents()
+
+
 if __name__ == "__main__":
     unittest.main()

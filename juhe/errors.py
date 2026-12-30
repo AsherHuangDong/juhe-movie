@@ -66,6 +66,9 @@ def humanize_error(error: object) -> ErrorInfo:
     elif "no space left" in low or "磁盘空间不足" in raw or "not enough space" in low:
         title = "磁盘空间不足"
         hint = "目标磁盘剩余空间不够；清理空间或换一个剩余空间更大的目录后重试。"
+    elif "目标文件不存在" in raw or "文件缺失" in raw:
+        title = "下载文件没有生成"
+        hint = "下载线程报告完成，但目标文件不存在或为空；点重试重新下载，仍失败请换一个下载目录。"
     detail = re.sub(r"\s+", " ", raw).strip()
     return ErrorInfo(errorClass=error_class, title=title, hint=hint,
                      detail=detail[:800])

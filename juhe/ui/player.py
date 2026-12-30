@@ -934,6 +934,10 @@ class PlayerNotice(QFrame):
             item = self.actions.takeAt(0)
             w = item.widget()
             if w is not None:
+                # deleteLater 在事件循环空闲前仍会让旧按钮可见；失败卡片刷新时
+                # 会出现两套按钮叠在一起，这里先隐藏并脱离父级再延迟销毁。
+                w.hide()
+                w.setParent(None)
                 w.deleteLater()
 
     def add_action(self, text: str, callback, primary: bool = False) -> None:
@@ -983,6 +987,7 @@ class PlayerPage(QWidget):
         self._local_media = False
         self._resume_override: Optional[int] = None
         self._resume_exact = False
+        self._last_known_position = 0
         self._last_history_save = 0.0
         self._history_key = ""
         self._resolved = ResolveCache()
@@ -1339,7 +1344,7 @@ class PlayerPage(QWidget):
         if item.source_id == self.source_id or not item.url:
             return
         season_no, episode_no = self._context()
-        pos = int(self.player.position() or 0)
+        pos = self._resume_position_for_switch()
         self.badge.setText(f"切换到 {item.source_name or item.source_id}…")
         self.status.setText("正在切换片源…")
         gen = self._source_gen + 1
@@ -1434,6 +1439,7 @@ class PlayerPage(QWidget):
     def _prepare_new_media(self) -> None:
         """换集/换源先回到暂停态并清空旧首帧；解析期间只显示中央 loading。"""
         self._loading = True
+        self._last_known_position = 0
         self.spec = None
         self.player.stop()
         self.player.setVideoOutput(None)
@@ -1609,11 +1615,13 @@ class PlayerPage(QWidget):
         info, log_path = incident(
             "player", detail,
             context=(self.detail.title if self.detail else title) + f" 第 {index + 1} 集")
-        body = "可以重新解析；如果还是不行，换一个可用片源继续看。"
+        body = "先换一个可用片源继续看；也可以重新解析当前源。"
         self.hint.hide()
         self.retry.hide()
         self.notice.set_message(title or info.title, body, info.detail, log_path)
-        self.notice.add_action("重新解析", lambda: self._load(index), primary=True)
+        # 失败后的第一动作是换源继续看，而不是反复点重试；重试保留为次要动作。
+        self.notice.add_action("换源播放", self._switch_first_alt, primary=True)
+        self.notice.add_action("重新解析", lambda: self._load(index))
         if self.spec and self.spec.lines:
             for i, line in enumerate(self.spec.lines):
                 if i == self.line:
@@ -1631,11 +1639,36 @@ class PlayerPage(QWidget):
         self.line = max(0, int(line))
         self._load(self.index)
 
+    def _resume_position_for_switch(self) -> int:
+        """换源时取真实进度；播放器报错/停止时 position 可能已归零，退回最近已知位置。"""
+        try:
+            current = int(self.player.position() or 0)
+        except Exception:  # noqa: BLE001
+            current = 0
+        last = int(getattr(self, "_last_known_position", 0) or 0)
+        pending = int(getattr(self, "_pending_seek", 0) or 0)
+        return max(0, current, last, pending)
+
     def _switch_alt_source(self, detail: TitleDetail) -> None:
         start = max(0, min(self.index, len(detail.all_episodes) - 1))
-        pos = int(self.player.position() or 0)
+        pos = self._resume_position_for_switch()
         self.play_series(detail, detail.source_id, start=start, resume_ms=pos or None,
                          variants=self.variants)
+
+    def _switch_first_alt(self) -> None:
+        """错误卡片上的「换源播放」：优先用已找到的同剧源，其次用详情页带来的源。"""
+        if not self.detail:
+            return
+        rows = self._alt_cache.get(self.detail.title) or []
+        if rows:
+            self._switch_alt_source(rows[0])
+            return
+        idx = next((i for i, item in enumerate(self.variants)
+                    if item.source_id and item.source_id != self.source_id and item.url), None)
+        if idx is not None:
+            self._on_source_changed(idx)
+            return
+        self.toast.emit("没有找到其它可用的同名片源")
 
     def _list_alternate_sources(self) -> None:
         """按标题找同剧其它源，列出可点的换源按钮，而不是悄悄失败。"""
@@ -1778,11 +1811,13 @@ class PlayerPage(QWidget):
         self._pending_seek = 0
         dur = self.player.duration()
         pos = max(0, min(self.player.position() + ms, dur or 0))
+        self._last_known_position = int(pos)
         self.player.setPosition(pos)
 
     def _seek_to(self, value: int) -> None:
         self._dragging = False
         self._pending_seek = 0
+        self._last_known_position = int(value)
         self.player.setPosition(value)
 
     def _on_scrub(self, on: bool) -> None:
@@ -1842,6 +1877,8 @@ class PlayerPage(QWidget):
 
     # ------------------------------------------------------------- 引擎事件
     def _on_position(self, pos: int) -> None:
+        if pos > 0:
+            self._last_known_position = int(pos)
         # 换源后的续播要等真实时长就绪；部分 HLS 源起播时先报 0，等
         # Loaded/首帧时 duration 仍为 0，之后再没有机会触发 seek。
         # 只要已经开始出位置，就再尝试一次，避免从 0 重新播放。
@@ -1880,6 +1917,7 @@ class PlayerPage(QWidget):
         # 换源/外部带入的进度按精确值恢复；普通历史续播仍跳过片头和片尾，
         # 避免刚开始就结束。
         if self._resume_exact or 3000 <= target < dur * 0.95:
+            self._last_known_position = int(target)
             self.player.setPosition(target)
             self.toast.emit(f"已续播到 {format_clock(target)}")
 

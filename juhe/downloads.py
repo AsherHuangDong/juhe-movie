@@ -356,6 +356,19 @@ class DownloadManager(QObject):
 
     def _finish(self, job: Job, state: str, detail: str, dest: str = "",
                 error: Optional[BaseException] = None) -> None:
+        # 完成态必须对应一个真实、非空的文件。下载线程可能因 ffmpeg 返回 0、
+        # 磁盘写入异常或目标被外部删除而“报告完成”，这里统一兜底成失败，
+        # 避免界面显示 100% 但文件根本不存在。
+        if state == "done":
+            real = False
+            try:
+                real = bool(dest) and os.path.isfile(dest) and os.path.getsize(dest) > 0
+            except OSError:
+                real = False
+            if not real:
+                state = "fail"
+                detail = "下载完成但文件缺失"
+                error = RuntimeError("下载完成，但目标文件不存在或为空")
         if state == "cancel":
             self._cleanup_cancel(job)
         if state == "fail":
