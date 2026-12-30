@@ -56,6 +56,16 @@ def humanize_error(error: object) -> ErrorInfo:
     raw = str(error or "").strip()
     error_class = _error_class(error)
     title, hint = ERROR_COPY[error_class]
+    low = raw.lower()
+    # 目标目录不可写 / 磁盘满不是站点问题，但也不能只说“缺组件”；
+    # 保留 evidence 的四类 errorClass，界面额外给可执行的本地处置话术。
+    if isinstance(error, PermissionError) or "permission denied" in low or \
+            "access is denied" in low or "拒绝访问" in raw or "errno 13" in low:
+        title = "目标目录不可写"
+        hint = "当前下载/片库目录没有写权限；换到可写目录，或给该目录授予写权限后重试。"
+    elif "no space left" in low or "磁盘空间不足" in raw or "not enough space" in low:
+        title = "磁盘空间不足"
+        hint = "目标磁盘剩余空间不够；清理空间或换一个剩余空间更大的目录后重试。"
     detail = re.sub(r"\s+", " ", raw).strip()
     return ErrorInfo(errorClass=error_class, title=title, hint=hint,
                      detail=detail[:800])

@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import os
 import re
@@ -24,11 +25,11 @@ from PySide6.QtWidgets import (QAbstractButton, QApplication, QComboBox, QFrame,
 
 from ..config import PLAYBACK_FILE
 from ..domain import CatalogItem, Episode, PlaySpec, TitleDetail
-from ..errors import humanize_error
 from ..history import HistoryStore, format_clock, normalize_title
 from ..net import StreamServer
 from ..playback import ResolveCache
 from .async_task import run_async
+from .error_view import incident, log_link_html
 from .theme import C
 from .widgets import link_icon
 
@@ -888,16 +889,18 @@ class PlayerNotice(QFrame):
         self.detail = QLabel("", self)
         self.detail.setObjectName("NoticeDetail")
         self.detail.setWordWrap(True)
-        self.detail.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.detail.setTextFormat(Qt.RichText)
+        self.detail.setOpenExternalLinks(True)
+        self.detail.setTextInteractionFlags(Qt.TextBrowserInteraction)
         self.detail.hide()
-        self.btn_detail = QPushButton("详情", self)
+        self.btn_detail = QPushButton("详情 / 日志", self)
         self.btn_detail.setCheckable(True)
         self.btn_detail.setCursor(Qt.PointingHandCursor)
         self.btn_detail.setFixedHeight(26)
         self.btn_detail.setStyleSheet(
-            "QPushButton{background:transparent;border:0;color:#8f9bb0;font-size:11px;"
+            "QPushButton{background:transparent;border:0;color:#6b92ff;font-size:12px;"
             "text-align:left;padding:0;}"
-            "QPushButton:hover{color:#dbe4f3;}")
+            "QPushButton:hover{color:#a9c0ff;}")
         self.btn_detail.toggled.connect(self._toggle_detail)
         self.btn_detail.hide()
         lay.addWidget(self.title)
@@ -909,17 +912,21 @@ class PlayerNotice(QFrame):
 
     def _toggle_detail(self, checked: bool) -> None:
         self.detail.setVisible(bool(checked))
-        self.btn_detail.setText("收起详情" if checked else "详情")
+        self.btn_detail.setText("收起详情 / 日志" if checked else "详情 / 日志")
         self.adjustSize()
 
-    def set_message(self, title: str, body: str, detail: str = "") -> None:
+    def set_message(self, title: str, body: str, detail: str = "",
+                    log_path: str = "") -> None:
         self.title.setText(title)
         self.body.setText(body)
-        self.detail.setText(f"技术详情：{detail}" if detail else "")
+        text = f"技术详情：{html.escape(detail)}" if detail else "技术详情：没有更多信息"
+        if log_path:
+            text += f"<br/>{log_link_html(log_path)}"
+        self.detail.setText(text)
         self.detail.hide()
         self.btn_detail.setChecked(False)
-        self.btn_detail.setText("详情")
-        self.btn_detail.setVisible(bool(detail))
+        self.btn_detail.setText("详情 / 日志")
+        self.btn_detail.setVisible(bool(detail or log_path))
         self.clear_actions()
 
     def clear_actions(self) -> None:
@@ -1599,11 +1606,13 @@ class PlayerPage(QWidget):
                 self._auto_switch_done = True
                 QTimer.singleShot(200, lambda: self._on_source_changed(nxt))
                 return
-        info = humanize_error(detail)
+        info, log_path = incident(
+            "player", detail,
+            context=(self.detail.title if self.detail else title) + f" 第 {index + 1} 集")
         body = "可以重新解析；如果还是不行，换一个可用片源继续看。"
         self.hint.hide()
         self.retry.hide()
-        self.notice.set_message(title or info.title, body, info.detail)
+        self.notice.set_message(title or info.title, body, info.detail, log_path)
         self.notice.add_action("重新解析", lambda: self._load(index), primary=True)
         if self.spec and self.spec.lines:
             for i, line in enumerate(self.spec.lines):

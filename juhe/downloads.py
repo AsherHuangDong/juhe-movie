@@ -25,8 +25,10 @@ import requests
 from Crypto.Cipher import AES
 from PySide6.QtCore import QObject, Signal
 
+from . import applog
 from .config import JOBS_FILE, Settings
 from .domain import Episode, PlaySpec
+from .errors import humanize_error
 from .net import UA, human_eta, human_speed, parse_playlist, pick_variant
 
 # 分片缓存放在系统临时目录，绝不落到用户的下载目录里。
@@ -83,6 +85,11 @@ class Job:
     done: int = 0
     bytes_: int = 0
     dest: str = ""
+    error_class: str = ""
+    error_title: str = ""
+    error_hint: str = ""
+    error_text: str = ""
+    log_path: str = ""
     created: float = 0.0
 
     def public(self) -> dict:
@@ -184,7 +191,9 @@ class DownloadManager(QObject):
         """只领取当前空闲槽位；标记 run 后再起线程，避免同一任务被重复启动。"""
         chosen: List[Job] = []
         with self._lock:
-            running = sum(1 for t in self._threads.values() if t.is_alive())
+            me = threading.current_thread()
+            running = sum(1 for t in self._threads.values()
+                          if t.is_alive() and t is not me)
             slots = max(0, self._settings.max_tasks - running)
             for job in self._jobs:
                 if slots <= 0:
@@ -208,6 +217,7 @@ class DownloadManager(QObject):
             t.start()
 
     def cancel(self, jid: int) -> None:
+        cleanup_now = False
         with self._lock:
             job = self._find(jid)
             if not job:
@@ -218,6 +228,9 @@ class DownloadManager(QObject):
             elif job.state in ("wait", "pause"):
                 job.state = "cancel"
                 job.detail = "已取消"
+                cleanup_now = True
+        if cleanup_now:
+            self._cleanup_cancel(job)
         self._after_change()
 
     def cancel_all(self) -> None:
@@ -225,6 +238,28 @@ class DownloadManager(QObject):
             ids = [j.id for j in self._jobs if j.state in ("wait", "run", "pause")]
         for jid in ids:
             self.cancel(jid)
+
+    def active_count(self) -> int:
+        """仍在运行的任务线程数；取消验收用它确认线程真的回落。"""
+        with self._lock:
+            return sum(1 for t in self._threads.values() if t.is_alive())
+
+    def wait_idle(self, timeout: float = 30.0) -> bool:
+        """等待任务线程退出；返回 True 表示已全部回落。"""
+        deadline = time.time() + max(0.0, float(timeout))
+        while time.time() < deadline:
+            with self._lock:
+                alive = [t for t in self._threads.values() if t.is_alive()]
+            if not alive:
+                return True
+            for t in alive:
+                t.join(timeout=min(0.2, max(0.0, deadline - time.time())))
+        return self.active_count() == 0
+
+    def shutdown(self, timeout: float = 3.0) -> None:
+        """关闭窗口时取消队列并给线程一个落盘/清理窗口，避免用户看到半截文件。"""
+        self.cancel_all()
+        self.wait_idle(timeout)
 
     def retry(self, jid: Optional[int] = None) -> None:
         with self._lock:
@@ -269,6 +304,35 @@ class DownloadManager(QObject):
     def _cache_dir(self, job: Job) -> str:
         return os.path.join(PARTS_ROOT, f"job{job.id}")
 
+    def _part_candidates(self, job: Job) -> List[str]:
+        out_dir = job.out_dir or self._settings.out_dir
+        name = job.filename or job.title
+        out: List[str] = []
+        for ext in (".mp4", ".ts", ".mkv", ".m4v"):
+            base = name[:-len(ext)] if name.lower().endswith(ext) else name
+            out.append(os.path.join(out_dir, f"{base}{ext}.part"))
+        return out
+
+    def _cleanup_cancel(self, job: Job) -> None:
+        """显式取消后不留半截文件/分片缓存；下次重试从队列重新开始。"""
+        for path in self._part_candidates(job):
+            try:
+                if os.path.isfile(path):
+                    os.remove(path)
+            except OSError:
+                pass
+        if job.dest:
+            try:
+                part = job.dest + ".part"
+                if os.path.isfile(part):
+                    os.remove(part)
+            except OSError:
+                pass
+        try:
+            shutil.rmtree(self._cache_dir(job), ignore_errors=True)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _find(self, jid: int) -> Optional[Job]:
         for j in self._jobs:
             if j.id == jid:
@@ -290,7 +354,19 @@ class DownloadManager(QObject):
             name = name[: -len(ext)]
         return os.path.join(out_dir, f"{name}{ext}")
 
-    def _finish(self, job: Job, state: str, detail: str, dest: str = "") -> None:
+    def _finish(self, job: Job, state: str, detail: str, dest: str = "",
+                error: Optional[BaseException] = None) -> None:
+        if state == "cancel":
+            self._cleanup_cancel(job)
+        if state == "fail":
+            info = humanize_error(error or RuntimeError(detail))
+            job.error_class = info.errorClass
+            job.error_title = info.title
+            job.error_hint = info.hint
+            job.error_text = info.detail
+            job.log_path = applog.record_exception(
+                "download", error or RuntimeError(detail),
+                context=f"{job.title} · {job.url}")
         with self._lock:
             job.state = state
             job.detail = detail
@@ -355,7 +431,7 @@ class DownloadManager(QObject):
                             return
                         time.sleep(0.15)
                     continue
-                self._finish(job, "fail", f"失败：{str(exc)[:120]}")
+                self._finish(job, "fail", f"失败：{str(exc)[:120]}", error=exc)
                 return
 
     # ---- 直链
@@ -435,7 +511,7 @@ class DownloadManager(QObject):
             raise RuntimeError("播放列表没有分片")
         total_est = sum(s.duration for s in segs)
         # fMP4 HLS（柚子等）需要在所有分片前先写 EXT-X-MAP 的 init 段，否则 m4s 无法解码
-        init_data = self._fetch_bytes(pl.map_uri, hdrs) if pl.map_uri else b""
+        init_data = self._fetch_bytes(pl.map_uri, hdrs, job) if pl.map_uri else b""
         total_units = len(segs) + (1 if init_data else 0)
         with self._lock:
             # 自动重试时保留上一轮已经下载到的最高进度，避免 99% 突然回到 15%。
@@ -454,7 +530,7 @@ class DownloadManager(QObject):
             with key_lock:
                 if uri in key_cache:
                     return key_cache[uri]
-            data = self._fetch_bytes(uri, hdrs)
+            data = self._fetch_bytes(uri, hdrs, job)
             with key_lock:
                 key_cache[uri] = data
             return data
@@ -466,7 +542,7 @@ class DownloadManager(QObject):
             part_path = os.path.join(cache, f"{idx:05d}.ts")
             if os.path.exists(part_path) and os.path.getsize(part_path) > 0:
                 return part_path, 0, float(seg.duration)
-            data = self._fetch_bytes(seg.url, hdrs)
+            data = self._fetch_bytes(seg.url, hdrs, job)
             if seg.key and seg.key.method.upper() == "AES-128" and seg.key.uri:
                 key = get_key(seg.key.uri)
                 iv = seg.key.iv or seg.key.seq.to_bytes(16, "big")
@@ -539,14 +615,13 @@ class DownloadManager(QObject):
         if exe:
             cmd = [exe, "-y", "-hide_banner", "-loglevel", "error", "-i", concat_ts,
                    "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", dest]
-            proc = subprocess.run(cmd, capture_output=True, creationflags=0x08000000)  # noqa: S603
-            if proc.returncode != 0:
+            rc, err = self._run_ffmpeg(job, cmd)
+            if rc != 0:
                 # 音频非 AAC 时退回纯 copy
-                proc2 = subprocess.run([exe, "-y", "-hide_banner", "-loglevel", "error",
-                                        "-i", concat_ts, "-c", "copy", dest],
-                                       capture_output=True, creationflags=0x08000000)
-                if proc2.returncode != 0:
-                    tail = (proc2.stderr or b"")[-200:].decode("utf-8", "ignore")
+                rc2, err2 = self._run_ffmpeg(job, [exe, "-y", "-hide_banner", "-loglevel", "error",
+                                                  "-i", concat_ts, "-c", "copy", dest])
+                if rc2 != 0:
+                    tail = (err2 or err)[-200:].decode("utf-8", "ignore")
                     raise RuntimeError(f"ffmpeg 封装失败：{tail}")
         else:
             raise RuntimeError("未找到 ffmpeg，无法封装为 mp4")
@@ -556,16 +631,33 @@ class DownloadManager(QObject):
             pass
         self._finish(job, "done", "已完成", dest)
 
+    def _run_ffmpeg(self, job: Job, cmd: List[str]) -> tuple[int, bytes]:
+        """封装可取消：用户点取消后终止 ffmpeg，避免“已取消”却继续生成文件。"""
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                creationflags=0x08000000)  # noqa: S603
+        while proc.poll() is None:
+            if job.state == "cancel" or _stop.is_set():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                raise RuntimeError("已取消")
+            time.sleep(0.2)
+        out, err = proc.communicate()
+        return int(proc.returncode or 0), err or b""
+
     # ---- HTTP 小工具
     _RETRY_STATUS = {403, 408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524}
 
     def _http_get(self, url: str, headers: Dict[str, str], timeout=(12, 30),
-                  tries: int = 4):
+                  tries: int = 4, stream: bool = False):
         last: Optional[Exception] = None
         for attempt in range(tries):
             resp = None
             try:
-                resp = requests.get(url, headers=headers, timeout=timeout)
+                resp = requests.get(url, headers=headers, timeout=timeout, stream=stream)
                 if resp.status_code in self._RETRY_STATUS:
                     status = resp.status_code
                     retry_after = resp.headers.get("Retry-After")
@@ -591,7 +683,12 @@ class DownloadManager(QObject):
                 if hint:
                     wait = min(4.0, max(wait, float(hint)))
                 time.sleep(wait)
-        raise RuntimeError(f"网络请求失败：{str(last)[:90]}") from last
+        err = RuntimeError(f"网络请求失败：{str(last)[:90]}")
+        err.errorClass = str(getattr(last, "errorClass", "") or "")  # type: ignore[attr-defined]
+        if not err.errorClass:  # type: ignore[attr-defined]
+            from .evidence import classify_error
+            err.errorClass = classify_error(last or RuntimeError("网络请求失败"))  # type: ignore[attr-defined]
+        raise err from last
 
     def _fetch_text(self, url: str, headers: Dict[str, str]) -> str:
         with self._http_get(url, headers) as r:
@@ -599,9 +696,16 @@ class DownloadManager(QObject):
                 r.encoding = "utf-8"
             return r.text
 
-    def _fetch_bytes(self, url: str, headers: Dict[str, str]) -> bytes:
-        with self._http_get(url, headers) as r:
-            return r.content
+    def _fetch_bytes(self, url: str, headers: Dict[str, str],
+                     job: Optional[Job] = None) -> bytes:
+        with self._http_get(url, headers, stream=True) as r:
+            chunks: List[bytes] = []
+            for chunk in r.iter_content(256 * 1024):
+                if job is not None and (job.state == "cancel" or _stop.is_set()):
+                    raise RuntimeError("已取消")
+                if chunk:
+                    chunks.append(chunk)
+            return b"".join(chunks)
 
 
 def _unpad_ts(data: bytes) -> bytes:

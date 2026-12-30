@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import os
 from collections import OrderedDict
 from typing import Dict, List, Optional, Tuple
@@ -21,7 +22,7 @@ from .. import library as lib
 from .. import library_health as lib_health
 from ..config import DATA_DIR, Settings
 from ..domain import CatalogItem, Episode, TitleDetail
-from ..errors import humanize_error
+from ..errors import ErrorInfo, humanize_error
 from ..history import HistoryEntry, HistoryStore, normalize_title
 from ..health import SourceHealthStore, health_text, health_tip, probe_source, probe_sources
 from ..net import human_size
@@ -30,10 +31,11 @@ from ..source_plan import (episode_at, group_by_source, pick_episode_source,
 from ..version import version_text
 from . import images
 from .async_task import run_async
+from .error_view import ErrorDialog, incident, log_link_html
 from .layout import FlowWidget
 from .library_health import LibraryHealthDialog, PassportDialog
 from .theme import C
-from .widgets import (CoverLabel, PosterCard, SearchEdit, SectionHeader, chip, ghost,
+from .widgets import (CoverLabel, ElidedLabel, PosterCard, SearchEdit, SectionHeader, chip, ghost,
                       link_action, primary)
 
 MAX_CARDS = 24
@@ -48,20 +50,22 @@ def _card_item(raw: dict, source_id: str, source_name: str, kind: str = "") -> C
 
 
 def _page_header(title: str, sub: str) -> Tuple[QWidget, QHBoxLayout]:
+    """标题与右侧操作同排，说明文字独占下一行，窄窗口不做三明治挤压。"""
     w = QWidget()
-    lay = QHBoxLayout(w)
+    root = QVBoxLayout(w)
+    root.setContentsMargins(0, 0, 0, 0)
+    root.setSpacing(2)
+    lay = QHBoxLayout()
     lay.setContentsMargins(0, 0, 0, 0)
     lay.setSpacing(10)
-    left = QVBoxLayout()
-    left.setSpacing(2)
     t = QLabel(title)
     t.setObjectName("PageTitle")
-    s = QLabel(sub)
-    s.setObjectName("PageSub")
-    left.addWidget(t)
-    left.addWidget(s)
-    lay.addLayout(left)
+    lay.addWidget(t)
     lay.addStretch(1)
+    s = ElidedLabel(sub)
+    s.setObjectName("PageSub")
+    root.addLayout(lay)
+    root.addWidget(s)
     return w, lay
 
 
@@ -407,7 +411,8 @@ class DiscoverPage(QWidget):
 
     def _source_error_card(self, src: object, err: str) -> QWidget:
         """把技术异常收进可折叠详情，第一行只给人话和可执行按钮。"""
-        info = humanize_error(err)
+        name = str(getattr(src, "name", "片源") or "片源")
+        info, path = incident(f"source:{name}", err, context=name)
         panel = QFrame()
         panel.setObjectName("SourceError")
         panel.setStyleSheet(
@@ -416,7 +421,7 @@ class DiscoverPage(QWidget):
         lay = QVBoxLayout(panel)
         lay.setContentsMargins(12, 10, 12, 10)
         lay.setSpacing(7)
-        title = QLabel(f"{getattr(src, 'name', '片源')} · {info.title}")
+        title = QLabel(f"{name} · {info.title}")
         title.setStyleSheet(f"color:{C['warn']}; font-size:13px; font-weight:600;")
         title.setWordWrap(True)
         hint = QLabel(info.hint)
@@ -428,21 +433,25 @@ class DiscoverPage(QWidget):
         btn_retry.clicked.connect(lambda: self.reload(self.page, force=True))
         btn_skip = ghost("跳过该源")
         btn_skip.clicked.connect(lambda: self._skip_source(str(getattr(src, "id", ""))))
-        btn_detail = ghost("详情")
+        btn_detail = ghost("详情 / 日志")
         btn_detail.setCheckable(True)
         row.addWidget(btn_retry)
         row.addWidget(btn_skip)
         row.addWidget(btn_detail)
         row.addStretch(1)
-        detail = QLabel(info.detail or "没有更多信息")
+        detail = QLabel()
         detail.setWordWrap(True)
-        detail.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        detail.setTextFormat(Qt.RichText)
+        detail.setOpenExternalLinks(True)
+        detail.setTextInteractionFlags(Qt.TextBrowserInteraction)
         detail.setStyleSheet(f"color:{C['text_dim']}; font-size:11px;")
+        detail.setText(f"技术详情：{html.escape(info.detail or '没有更多信息')}<br/>"
+                       f"{log_link_html(path)}")
         detail.hide()
 
         def toggle_detail(checked: bool) -> None:
             detail.setVisible(bool(checked))
-            btn_detail.setText("收起详情" if checked else "详情")
+            btn_detail.setText("收起详情 / 日志" if checked else "详情 / 日志")
 
         btn_detail.toggled.connect(toggle_detail)
         lay.addWidget(title)
@@ -1557,6 +1566,28 @@ class DownloadsPage(QWidget):
         self.bar.setTextVisible(False)
         root.addWidget(self.bar)
 
+        # 失败任务的人话出口：标题 + 一句处置建议 + 详情/日志，不让用户只看到截断单元格。
+        self.error_banner = QFrame()
+        self.error_banner.setObjectName("DownloadError")
+        self.error_banner.setStyleSheet(
+            "QFrame#DownloadError{background:rgba(239,95,107,0.08);"
+            "border:1px solid rgba(239,95,107,0.34);border-radius:8px;}")
+        elay = QHBoxLayout(self.error_banner)
+        elay.setContentsMargins(12, 8, 12, 8)
+        elay.setSpacing(10)
+        self.error_title = QLabel("")
+        self.error_title.setStyleSheet(f"color:{C['err']}; font-size:13px; font-weight:600;")
+        self.error_hint = ElidedLabel("")
+        self.error_hint.setStyleSheet(f"color:{C['text_dim']}; font-size:12px;")
+        self.btn_error_detail = ghost("详情 / 日志")
+        self.btn_error_detail.clicked.connect(self._show_error_detail)
+        elay.addWidget(self.error_title)
+        elay.addWidget(self.error_hint, 1)
+        elay.addWidget(self.btn_error_detail)
+        self.error_banner.hide()
+        root.addWidget(self.error_banner)
+        self._error_job: Optional[dict] = None
+
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(["名称", "状态", "进度", "速度", "剩余", "文件"])
         self.table.verticalHeader().setVisible(False)
@@ -1564,7 +1595,7 @@ class DownloadsPage(QWidget):
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setShowGrid(False)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        for i, wdt in ((1, 90), (2, 80), (3, 100), (4, 90), (5, 200)):
+        for i, wdt in ((1, 160), (2, 76), (3, 92), (4, 82), (5, 240)):
             self.table.setColumnWidth(i, wdt)
         self.table.doubleClicked.connect(self._open_selected)
         root.addWidget(self.table, 1)
@@ -1578,6 +1609,7 @@ class DownloadsPage(QWidget):
         self._rows = []
         running = done = failed = 0
         total_pct = 0.0
+        latest_error: Optional[dict] = None
         for job in jobs:
             row = self.table.rowCount()
             self.table.insertRow(row)
@@ -1589,10 +1621,14 @@ class DownloadsPage(QWidget):
                 done += 1
             elif state in ("fail", "cancel"):
                 failed += 1
+            if state == "fail" and latest_error is None:
+                latest_error = job
             label = {"wait": "排队", "run": "下载中", "pause": "已暂停", "done": "已完成",
                      "fail": "失败", "cancel": "已取消"}.get(state, state)
+            if state == "fail":
+                label = str(job.get("error_title") or job.get("detail") or "下载失败")
             self._set(row, 0, str(job["title"]))
-            self._set(row, 1, label + (f" · {job.get('detail', '')}"[:38] if job.get("detail") and state in ("fail", "cancel", "run") else ""))
+            self._set(row, 1, label)
             self._set(row, 2, f"{float(job['pct']):.0f}%")
             self._set(row, 3, str(job.get("speed_text") or "—"))
             self._set(row, 4, str(job.get("eta_text") or "—"))
@@ -1608,6 +1644,15 @@ class DownloadsPage(QWidget):
             self.table.item(row, 1).setForeground(color)
             total_pct += float(job["pct"])
         self.stat.setText(f"共 {len(jobs)} 个任务 · 进行中 {running} · 完成 {done} · 异常 {failed}")
+        self._error_job = latest_error
+        if latest_error:
+            self.error_title.setText(f"{latest_error.get('title') or '下载任务'} · "
+                                     f"{latest_error.get('error_title') or '下载失败'}")
+            self.error_hint.setText(str(latest_error.get("error_hint") or
+                                       "点「详情 / 日志」查看技术原因和本机日志路径。"))
+            self.error_banner.show()
+        else:
+            self.error_banner.hide()
         if jobs:
             self.bar.setValue(int(total_pct / len(jobs) * 10))
         else:
@@ -1615,6 +1660,23 @@ class DownloadsPage(QWidget):
         for rid in sel_ids:
             if rid in self._rows:
                 self.table.selectRow(self._rows.index(rid))
+
+    def _show_error_detail(self) -> None:
+        job = self._error_job
+        if not job:
+            return
+        log = str(job.get("log_path") or "")
+        if not log:
+            info, log = incident("download", RuntimeError(str(job.get("detail") or "下载失败")),
+                                 context=str(job.get("title") or ""))
+        else:
+            info = ErrorInfo(
+                errorClass=str(job.get("error_class") or "dependency"),
+                title=str(job.get("error_title") or "下载失败"),
+                hint=str(job.get("error_hint") or "查看技术详情和日志后重试。"),
+                detail=str(job.get("error_text") or job.get("detail") or ""),
+            )
+        ErrorDialog(self, info, log, str(job.get("title") or "")).exec()
 
     def _set(self, row: int, col: int, text: str) -> None:
         item = QTableWidgetItem(text)

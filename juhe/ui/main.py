@@ -334,5 +334,5 @@ class MainWindow(QMainWindow):
         if self.player.is_fullscreen():
             self._set_player_fullscreen(False)
         self.player.stop()
-        self.manager.cancel_all()
+        self.manager.shutdown(3.0)
         super().closeEvent(ev)

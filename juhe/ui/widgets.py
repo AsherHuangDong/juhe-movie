@@ -56,6 +56,37 @@ def link_action(text: str = "复制链接") -> QPushButton:
 
 
 
+class ElidedLabel(QLabel):
+    """按可用宽度省略的说明文字；窄窗口下不把同一行的按钮顶出边界。"""
+
+    def __init__(self, text: str = "", parent=None) -> None:
+        super().__init__(parent)
+        self._full = str(text or "")
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setMinimumWidth(0)
+        self.setToolTip(self._full)
+        self._apply()
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        self._full = str(text or "")
+        self.setToolTip(self._full)
+        self._apply()
+
+    def fullText(self) -> str:  # noqa: N802
+        return self._full
+
+    def resizeEvent(self, ev) -> None:  # noqa: N802
+        super().resizeEvent(ev)
+        self._apply()
+
+    def _apply(self) -> None:
+        width = max(0, self.width() - 2)
+        if width <= 0:
+            super().setText(self._full)
+            return
+        super().setText(self.fontMetrics().elidedText(self._full, Qt.ElideRight, width))
+
+
 class CoverLabel(QWidget):
     """圆角封面：加载完成前显示渐变占位。"""
 

@@ -21,13 +21,20 @@ class _Bridge(QObject):
         token = next(self._ids)
         self._hooks[token] = (on_ok, on_err)
 
+        def emit(payload, error: str) -> None:
+            try:
+                self.done.emit(token, payload, error)
+            except RuntimeError:
+                # 应用已退出、Bridge 已销毁，后台线程不能再往已删除的 QObject 发信号。
+                return
+
         def worker() -> None:
             try:
                 result = fn()
             except Exception as exc:  # noqa: BLE001
-                self.done.emit(token, None, f"{exc}")
+                emit(None, f"{exc}")
                 return
-            self.done.emit(token, result, "")
+            emit(result, "")
 
         threading.Thread(target=worker, daemon=True).start()
         return token

@@ -95,8 +95,11 @@ def main() -> int:
 
     from juhe.ui.main import MainWindow
     from juhe.ui.copytext import install_text_copy
+    from juhe.applog import ensure_log, record
 
     install_text_copy(app)
+    ensure_log()
+    record("INFO", "app", f"启动 {VERSION}", context=HERE)
 
     win = MainWindow()
     win.show()

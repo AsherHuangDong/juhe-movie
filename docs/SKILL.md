@@ -59,8 +59,10 @@ spec = c.resolve("youzi", detail.seasons[0].episodes[0])  # m3u8/mp4 直链
 
 - 分页语义分开：`CatalogPage.total` 是当前页条目数，`CatalogPage.total_count` 是站点声明的全站/搜索结果总数，`total_actual` 在缺失时回退当前页。发现页必须用 `total_actual` 汇总，不能拿当前页条数当总数；新适配器要在 `discover()`/`search()` 回填真实总数。
 - 搜索输入变化先把页码重置为 1，并把页签置为「正在搜索/正在加载」、禁用上一页/下一页，防止旧页数字和旧卡片残留。
-- 片源错误统一走 `juhe/errors.py` 的 `humanize_error()`：文案只从 `errorClass`（network/http/parse/dependency）派生，四类各一句人话，不再维护 tls/timeout/auth 旧分类；技术原文只进 `detail`，默认折叠。发现页错误卡片按钮固定为「重试 / 跳过该源 / 详情」；跳过只对本次运行生效，排序/搜索/刷新后清空。
+- 片源错误统一走 `juhe/errors.py` 的 `humanize_error()`：文案只从 `errorClass`（network/http/parse/dependency）派生，四类各一句人话，不再维护 tls/timeout/auth 旧分类；技术原文只进 `detail`，默认折叠。发现页错误卡片按钮固定为「重试 / 跳过该源 / 详情 / 日志」；跳过只对本次运行生效，排序/搜索/刷新后清空。
 - 不允许把 `HTTPConnectionPool(...)`、`SSLError(...)`、堆栈或异常类型直接当正文显示；技术原文只能出现在可展开的详情里。
+- 错误出口必须同时给「人话标题 + 处置建议 + 技术原文 + 本机日志路径」：发现页错误卡、播放器 `PlayerNotice`、下载页失败横幅共用 `juhe/ui/error_view.py`；下载页横幅按钮「详情 / 日志」打开 `ErrorDialog`，播放器按钮为「详情 / 日志」（展开后含 `file:///` 链接）。日志文件在 `<JUHE_DATA_DIR>\juhe_app.log`，2MB 轮转，写入前会脱敏 `token/sign/cookie/session` 等查询参数。
+- 下载页失败任务顶部必须有失败摘要横幅（任务名 · 人话标题、处置建议、`详情 / 日志` 按钮），状态列只显示人话标题，完整路径与技术原文走 tooltip/对话框，不能只给被截断的单元格。
 
 ## 复制链接
 

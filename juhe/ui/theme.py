@@ -22,7 +22,7 @@ C = {
 QSS = f"""
 * {{ outline: none; }}
 QWidget {{ background: {C['bg']}; color: {C['text']};
-           font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; font-size: 13px; }}
+           font-family: "Microsoft YaHei UI", "Noto Sans SC", "Segoe UI", sans-serif; font-size: 13px; }}
 QToolTip {{ background: {C['panel_hi']}; color: {C['text']}; border: 1px solid {C['line']};
             padding: 6px 8px; border-radius: 6px; }}
 

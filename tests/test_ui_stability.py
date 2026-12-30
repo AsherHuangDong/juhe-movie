@@ -1,0 +1,130 @@
+"""第七轮 UI/稳定性回归：错误出口、取消清理、超长路径与可访问说明。"""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from juhe import applog
+from juhe.domain import PlaySpec
+from juhe.downloads import DownloadManager
+from juhe.errors import humanize_error
+
+
+class _NoPersistManager(DownloadManager):
+    def _load(self) -> None:
+        self._jobs = []
+        self._seq = 0
+
+    def _save(self) -> None:
+        return None
+
+
+def _settings(out_dir: str):
+    return SimpleNamespace(out_dir=out_dir, quality="自动（最高）", jobs=2, max_tasks=1)
+
+
+class _NotFound(BaseHTTPRequestHandler):
+    def do_GET(self):  # noqa: N802
+        self.send_response(404)
+        self.end_headers()
+        self.wfile.write(b"not found")
+
+    def log_message(self, *args):
+        return None
+
+
+class ErrorClassUiTest(unittest.TestCase):
+    def test_permission_error_has_actionable_copy(self) -> None:
+        info = humanize_error(PermissionError("Permission denied: C:\\只读目录"))
+        self.assertEqual(info.errorClass, "dependency")
+        self.assertEqual(info.title, "目标目录不可写")
+        self.assertIn("写权限", info.hint)
+        self.assertIn("Permission denied", info.detail)
+
+    def test_http_status_survives_manager_wrapper(self) -> None:
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _NotFound)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                mgr = _NoPersistManager(_settings(tmp), catalog=None)
+                with self.assertRaises(RuntimeError) as ctx:
+                    mgr._http_get(f"http://127.0.0.1:{srv.server_port}/x", {})
+                self.assertEqual(getattr(ctx.exception, "errorClass", ""), "http")
+                self.assertEqual(humanize_error(ctx.exception).errorClass, "http")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_log_redacts_signed_query(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "juhe_app.log")
+            with patch.object(applog, "LOG_FILE", path):
+                got = applog.record_exception(
+                    "download", RuntimeError("GET https://x.test/a.m3u8?token=abc&sign=deadbeef"))
+                self.assertEqual(got, path)
+                with open(path, encoding="utf-8") as fh:
+                    text = fh.read()
+                self.assertIn("errorClass=dependency", text)
+                self.assertNotIn("abc", text)
+                self.assertNotIn("deadbeef", text)
+
+
+class CancelCleanupTest(unittest.TestCase):
+    def test_cancel_waiting_job_removes_part_and_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = _NoPersistManager(_settings(tmp), catalog=None)
+            jid = mgr.add(PlaySpec(kind="direct", url="http://example.invalid/x.mp4"), "测试剧-1")
+            job = mgr._find(jid)
+            path = os.path.join(tmp, "测试剧-1.mp4.part")
+            with open(path, "wb") as f:
+                f.write(b"half")
+            cache = mgr._cache_dir(job)
+            os.makedirs(cache, exist_ok=True)
+            with open(os.path.join(cache, "00001.ts.part"), "wb") as f:
+                f.write(b"part")
+            mgr.cancel(jid)
+            self.assertEqual(job.state, "cancel")
+            self.assertFalse(os.path.exists(path), "取消后不应留下半截文件")
+            self.assertFalse(os.path.exists(cache), "取消后分片缓存也要清掉")
+            self.assertEqual(mgr.active_count(), 0)
+
+
+class DownloadsBannerTest(unittest.TestCase):
+    def test_failed_job_exposes_detail_and_log_entry(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication([])
+        from juhe.ui.pages import DownloadsPage
+
+        page = DownloadsPage(_NoPersistManager(_settings(tempfile.gettempdir()), catalog=None))
+        page.refresh([{
+            "id": 1, "title": "失败样本-1", "state": "fail", "pct": 12.0,
+            "speed_text": "", "eta_text": "失败", "dest": "", "detail": "失败",
+            "error_title": "目标目录不可写",
+            "error_hint": "换到可写目录后重试。",
+            "error_text": "Permission denied",
+            "error_class": "dependency", "log_path": os.path.join(tempfile.gettempdir(), "x.log"),
+        }])
+        self.assertFalse(page.error_banner.isHidden())
+        self.assertIn("目标目录不可写", page.error_title.text())
+        self.assertIn("详情 / 日志", page.btn_error_detail.text())
+        page.deleteLater()
+        app.processEvents()
+
+
+if __name__ == "__main__":
+    unittest.main()
