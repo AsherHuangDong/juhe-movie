@@ -14,24 +14,51 @@ if ROOT not in sys.path:
 from juhe.domain import (CatalogItem, CatalogPage, Episode, Section, Season, Source,
                          TitleDetail)
 from juhe.errors import humanize_error
-from juhe.health import health_text, health_tip, probe_source  # noqa: E402
+from juhe.evidence import ERROR_CLASSES
+from juhe.health import (  # noqa: E402
+    error_class_summary, health_text, health_tip, probe_source,
+)
 from juhe.ui.pages import LibraryPage  # noqa: E402
 
 
 class ErrorHumanizeTest(unittest.TestCase):
-    def test_ssl_raw_is_human_first(self) -> None:
-        raw = ("HTTPConnectionPool(host='www.yeguodj.com', port=443): Max retries exceeded "
-               "with url: /api.php (Caused by SSLError(SSLEOFError(8, 'EOF occurred in "
-               "violation of protocol (_ssl.c:1016)')))")
-        info = humanize_error(raw)
-        self.assertEqual(info.title, "片源连接被中断")
-        self.assertNotIn("HTTPConnectionPool", info.title)
-        self.assertNotIn("SSLEOF", info.hint)
-        self.assertIn("SSL", info.detail)
+    """humanize_error 只从 errorClass 派生，四类各一条固定单测。"""
 
-    def test_timeout_and_empty(self) -> None:
-        self.assertEqual(humanize_error("ReadTimeout: timed out").kind, "timeout")
-        self.assertEqual(humanize_error("没有找到可用内容").kind, "empty")
+    TITLES = {
+        "network": "连不上片源",
+        "http": "片源返回了错误状态",
+        "parse": "片源内容解析失败",
+        "dependency": "本机缺少运行组件",
+    }
+
+    def _info(self, error_class: str, raw: str):
+        exc = RuntimeError(raw)
+        exc.errorClass = error_class
+        info = humanize_error(exc)
+        self.assertIn(info.errorClass, ERROR_CLASSES)
+        self.assertEqual(info.errorClass, error_class)
+        self.assertEqual(info.title, self.TITLES[error_class])
+        self.assertTrue(info.hint, "提示不能为空")
+        self.assertEqual(info.detail, raw, "技术原文只进 detail")
+        self.assertEqual(humanize_error(raw).errorClass, error_class,
+                         "界面直接传原文字符串时也必须走同一套分类")
+        return info
+
+    def test_network_copy(self) -> None:
+        info = self._info("network", "HTTPConnectionPool: Max retries exceeded (SSLError)")
+        self.assertNotIn("HTTPConnectionPool", info.title + info.hint)
+
+    def test_http_copy(self) -> None:
+        info = self._info("http", "接口 HTTP 403：forbidden")
+        self.assertIn("4xx/5xx", info.hint)
+
+    def test_parse_copy(self) -> None:
+        info = self._info("parse", "KeyError: 'videoUrl'")
+        self.assertIn("结构", info.hint)
+
+    def test_dependency_copy(self) -> None:
+        info = self._info("dependency", "ModuleNotFoundError: No module named 'Crypto'")
+        self.assertIn("依赖", info.hint)
 
 
 class CatalogPageTotalTest(unittest.TestCase):
@@ -120,6 +147,30 @@ class HealthStageTest(unittest.TestCase):
         self.assertIn("部分不可用", health_text(row))
         self.assertIn("搜索接口", health_text(row))
         self.assertIn("播放解析：失败", health_tip(row))
+
+    def test_report_error_class_summary_lists_each_failed_stage(self) -> None:
+        row = {
+            "source_id": "fake", "name": "测试源", "stage": "search",
+            "errorClass": "http",
+            "stages": {
+                "homepage": {"ok": True, "errorClass": ""},
+                "search": {"ok": False, "errorClass": "http"},
+                "detail": {"ok": False, "errorClass": "parse"},
+                "resolve": {"skipped": True, "ok": True, "errorClass": ""},
+            },
+        }
+        summary = error_class_summary([row])
+        self.assertEqual(summary["counts"],
+                         {"network": 0, "http": 1, "parse": 1, "dependency": 0})
+        self.assertEqual([(f["stage"], f["errorClass"]) for f in summary["failures"]],
+                         [("search", "http"), ("detail", "parse")])
+
+    def test_report_error_class_summary_keeps_probe_failure(self) -> None:
+        row = {"source_id": "fake", "name": "测试源", "stage": "probe",
+               "errorClass": "network", "stages": {}}
+        summary = error_class_summary([row])
+        self.assertEqual(summary["counts"]["network"], 1)
+        self.assertEqual(summary["failures"][0]["stage"], "probe")
 
 
 if __name__ == "__main__":

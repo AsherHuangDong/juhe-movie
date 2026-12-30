@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -36,12 +37,23 @@ def _contract_row(source_id: str, error_class: str = "", stage: str = "ok") -> d
     }
 
 
+def _summary(failures=()):
+    counts = {name: 0 for name in ("network", "http", "parse", "dependency")}
+    rows = []
+    for source_id, stage, error_class in failures:
+        counts[error_class] = counts.get(error_class, 0) + 1
+        rows.append({"source_id": source_id, "source_name": source_id,
+                     "stage": stage, "errorClass": error_class})
+    return {"counts": counts, "failures": rows}
+
+
 class SchemaConformanceTest(unittest.TestCase):
     def test_valid_contract_payload_passes(self) -> None:
         payload = {
             "checked_at": "2026-12-31 10:00:00", "deep": True,
             "rows": [_contract_row("youzi"), _contract_row("lizhidj-com")],
             "load_errors": {},
+            "errorClass_summary": _summary(),
         }
         rep = schema_mod.Report()
         schema_mod.validate_contract(payload, rep, "contract")
@@ -52,6 +64,7 @@ class SchemaConformanceTest(unittest.TestCase):
             "checked_at": "2026-12-31 10:00:00", "deep": True,
             "rows": [_contract_row("bad", error_class="unknown", stage="detail")],
             "load_errors": {},
+            "errorClass_summary": _summary([("bad", "detail", "unknown")]),
         }
         rep = schema_mod.Report()
         schema_mod.validate_contract(payload, rep, "contract")
@@ -74,7 +87,9 @@ class SchemaConformanceTest(unittest.TestCase):
         self.assertEqual(rep.failed, 0, rep.render())
 
     def test_main_exit_zero_on_fixtures(self) -> None:
-        code = schema_mod.main(["--fixtures", str(FIXTURES)])
+        with tempfile.TemporaryDirectory() as empty_reports:
+            code = schema_mod.main(["--fixtures", str(FIXTURES),
+                                    "--reports", empty_reports])
         self.assertEqual(code, 0)
 
 

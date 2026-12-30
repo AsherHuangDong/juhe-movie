@@ -21,7 +21,7 @@ import requests
 
 from .config import HEALTH_FILE
 from .domain import Source
-from .evidence import classify_error
+from .evidence import classify_error, summarize_error_classes
 from .sites import adapter_for
 
 STAGE_NAMES = {
@@ -330,6 +330,39 @@ def _failed_stage_names(row: dict) -> List[str]:
         if isinstance(info, dict) and not info.get("skipped") and not info.get("ok"):
             names.append(STAGE_NAMES.get(name, name))
     return names
+
+
+def error_class_failures(rows: List[dict]) -> List[dict]:
+    """把片源行里的失败环节摊平成 ``source_id/stage/errorClass`` 清单。"""
+    failures: List[dict] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        found_stage = False
+        for stage, info in (row.get("stages") or {}).items():
+            if not isinstance(info, dict) or info.get("skipped") or info.get("ok"):
+                continue
+            found_stage = True
+            failures.append({
+                "source_id": str(row.get("source_id") or ""),
+                "source_name": str(row.get("name") or ""),
+                "stage": str(stage),
+                "errorClass": str(info.get("errorClass") or ""),
+            })
+        # 探测线程整体失败时没有环节行，但行级仍有 errorClass。
+        if not found_stage and str(row.get("errorClass") or ""):
+            failures.append({
+                "source_id": str(row.get("source_id") or ""),
+                "source_name": str(row.get("name") or ""),
+                "stage": str(row.get("stage") or "probe"),
+                "errorClass": str(row.get("errorClass") or ""),
+            })
+    return failures
+
+
+def error_class_summary(rows: List[dict]) -> dict:
+    """报告级 errorClass 汇总：四类计数 + 每条失败归属的片源与环节。"""
+    return summarize_error_classes(error_class_failures(rows))
 
 
 def health_text(row: dict) -> str:

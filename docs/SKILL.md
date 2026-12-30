@@ -7,7 +7,7 @@ description: 操作、启动、排障或继续开发“聚合影库（youzi-dl�
 
 # 聚合影库
 
-原生 PySide6 桌面客户端。**路径约定**：仓库默认放在 `D:\tools\youzi-dl`，这只是默认值；克隆到任意目录都可用，下文出现该路径时按“本机实际仓库根目录”替换即可。数据目录默认跟随 exe/仓库根目录，可用环境变量 `JUHE_DATA_DIR` 覆盖。当前版本 `4.4.3`（4.2.x 的错误出口、真实分页、片库状态、播放失败换源与片源六阶段体检继续保留；4.3.0 修复发现页作品卡点击链与详情页播放入口；4.4.0 详情页去掉播放源列表，只按全部源的最大集数展示，播放和下载逐集自动选最高清晰度源，换源只在播放页；4.4.1 修复播放页换源后进度从头开始；4.4.2 片库播放返回回到片库列表；4.4.3 去掉片库“操作”列，`打开所在文件夹`留在每行右键菜单）。
+原生 PySide6 桌面客户端。**路径约定**：仓库默认放在 `D:\tools\youzi-dl`，这只是默认值；克隆到任意目录都可用，下文出现该路径时按“本机实际仓库根目录”替换即可。数据目录默认跟随 exe/仓库根目录，可用环境变量 `JUHE_DATA_DIR` 覆盖。当前版本 `4.4.5`（4.2.x 的错误出口、真实分页、片库状态、播放失败换源与片源六阶段体检继续保留；4.3.0 修复发现页作品卡点击链与详情页播放入口；4.4.0 详情页去掉播放源列表，只按全部源的最大集数展示，播放和下载逐集自动选最高清晰度源，换源只在播放页；4.4.1 修复播放页换源后进度从头开始；4.4.2 片库播放返回回到片库列表；4.4.3 去掉片库“操作”列，`打开所在文件夹`留在每行右键菜单；4.4.4 新增片源契约命令行体检 `scripts\adapter_contract.py`，荔枝接口瞬时 TLS 断连自动重试 3 次；4.4.5 界面错误文案改由 `errorClass` 派生，体检报告新增四类汇总）。
 
 **没有 `scripts/juhe_cli.py`，也没有 `juhe` 命令行入口。** 不要再调用不存在的 CLI；需要无界面验证时，用固定 Python 直接跑下面的 API 片段，GUI 用现有快捷方式或 `pythonw juhe_app.py`。
 
@@ -40,7 +40,8 @@ spec = c.resolve("youzi", detail.seasons[0].episodes[0])  # m3u8/mp4 直链
 - 本机已加本地片源「2048ai」（`2048ai-vip`，`https://2048ai.vip/media`，`kind=madou`）。适配器在 `juhe/sites/modules/madou.py`。**`/media` 是 AI 短剧入口，不是普通视频流**：目录走 `GET https://mdaiapi.2346dv1m.work/api/v1/short-dramas?productId=1&sortBy=latest|heat&page=&size=`（全站约 371 部），搜索走 `/api/v1/search?...&contentType=drama`，详情走 `/api/v1/short-dramas/{id}?productId=1`，详情里的 `episodes[]` 直接给每集 `videoId / episodeNo / videoUrl / durationSec`。公开页是 `/media/short-dramas/{id}`，具体集是 `/media/short-dramas/{id}/episodes/{episodeNo}`。不要再用 `/api/v1/videos` 的普通视频列表冒充 AI 短剧。封面只混淆前 100 字节（与 `2020-zq3-888` 循环 XOR）；`videoUrl` 的 m3u8 要先拼 `https://gwbe.jw5cqzrc.work/api/resource-pool/m3u8/decode/by/path?path=<urlencode(path)>` 才能播放/下载。片源 base 可以带 `/media`，请求头 `Origin` 必须只取 `scheme://host`，带路径会被接口判 `Invalid CORS request`。接口域名若变更，优先从浏览器网络面板的 `/short-dramas` 请求重新确认。
 - 片源只需在「片源」页添加/编辑一次，保存后写入 `jy_sources.json`；同一数据目录重启或同目录替换 exe 都不会丢。只有换 exe 目录、换机器或删除该 JSON 时才需要重新添加。添加/保存后会自动跑六项体检；「测试解析」也跑六项，不再只测目录。
 - 新站接入先判断平台：同一平台（同域名族/同 API 结构）只写一个适配器，所有镜像站共用；不要为每个镜像复制代码。通用 HTML 站走 `GenericAdapter`，只能覆盖 `<img>/<video>` 直出；Nuxt/React 等前端站如果数据在 `__NUXT_DATA__` 或站内 API，必须写专用适配器或 spec。接入后必须过六项：首页、搜索、封面、详情、播放解析、下载链路。
-- 片源契约在 `Adapter.contract()`：目录/搜索/详情/播放/分页/是否需要会话；`juhe/health.py` 的 `probe_source(deep=True)` 分六项跑首页目录/搜索接口/封面/详情/播放解析/下载链路，逐项记录 `stages[name]={ok,ms,error,items,episodes,bytes}`。下载链路只取首个 HLS 分片或直链前 64KB 验证可达，不整集下载。任一项失败整体标“部分不可用”（`partial=True`），`health_text()` 显示失败阶段，`health_tip()` 列出每项耗时与错误；结果落 `juhe_source_health.json`，片源页支持「体检片源」。不要再把“目录能打开”等同于整站正常。
+- 片源契约在 `Adapter.contract()`：目录/搜索/详情/播放/分页/是否需要会话；`juhe/health.py` 的 `probe_source(deep=True)` 分六项跑首页目录/搜索接口/封面/详情/播放解析/下载链路，逐项记录 `stages[name]={ok,ms,error,errorClass,items,episodes,bytes}`。下载链路只取首个 HLS 分片或直链前 64KB 验证可达，不整集下载。任一项失败整体标“部分不可用”（`partial=True`），`health_text()` 显示失败阶段，`health_tip()` 列出每项耗时与错误；结果落 `juhe_source_health.json`，片源页支持「体检片源」。不要再把“目录能打开”等同于整站正常。
+- 体检报告新增 `errorClass_summary`：`counts` 固定给 `network/http/parse/dependency` 四类计数，`failures` 逐条列 `source_id/source_name/stage/errorClass`；在线报告、`--offline` 与 `--replay` 共用同一结构，四类计数之和必须等于失败清单条数。
 - 设置页「导出诊断」写 `juhe_diagnostics.json`：应用路径、数据文件大小、history/content 计数、任务状态、片源体检、磁盘空间；**不得导出 Cookie、token、播放地址或完整标题列表**。排障优先让用户提供这个 JSON，而不是截图。
 - 新增/修改片源不只验目录：先 `discover`，再 `detail`，最后确认真实首集/末集能拿到 m3u8/mp4；通用 `/video/<id>/` 详情页的选集必须按同一详情路径归集，不能把推荐作品当集。
 - 通用站封面如果来自外部图床且是加密二进制，优先用站内 `/share/video/<id>/cover`；发现页封面加载有 3 次重试，失败缓存 90 秒后允许再试。
@@ -58,7 +59,7 @@ spec = c.resolve("youzi", detail.seasons[0].episodes[0])  # m3u8/mp4 直链
 
 - 分页语义分开：`CatalogPage.total` 是当前页条目数，`CatalogPage.total_count` 是站点声明的全站/搜索结果总数，`total_actual` 在缺失时回退当前页。发现页必须用 `total_actual` 汇总，不能拿当前页条数当总数；新适配器要在 `discover()`/`search()` 回填真实总数。
 - 搜索输入变化先把页码重置为 1，并把页签置为「正在搜索/正在加载」、禁用上一页/下一页，防止旧页数字和旧卡片残留。
-- 片源错误统一走 `juhe/errors.py` 的 `humanize_error()`：第一行只显示人话标题和提示，HTTP/SSL/JSON 等原文截断进 `detail`，默认折叠。发现页错误卡片按钮固定为「重试 / 跳过该源 / 详情」；跳过只对本次运行生效，排序/搜索/刷新后清空。
+- 片源错误统一走 `juhe/errors.py` 的 `humanize_error()`：文案只从 `errorClass`（network/http/parse/dependency）派生，四类各一句人话，不再维护 tls/timeout/auth 旧分类；技术原文只进 `detail`，默认折叠。发现页错误卡片按钮固定为「重试 / 跳过该源 / 详情」；跳过只对本次运行生效，排序/搜索/刷新后清空。
 - 不允许把 `HTTPConnectionPool(...)`、`SSLError(...)`、堆栈或异常类型直接当正文显示；技术原文只能出现在可展开的详情里。
 
 ## 复制链接

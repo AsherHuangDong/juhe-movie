@@ -15,11 +15,11 @@ VSVersionInfo(
         '080404b0',
         [StringStruct('CompanyName', 'juhe'),
          StringStruct('FileDescription', '聚合影库'),
-         StringStruct('FileVersion', '4.4.4'),
+         StringStruct('FileVersion', '4.4.5'),
          StringStruct('InternalName', 'JuheMovie'),
          StringStruct('OriginalFilename', '聚合影库.exe'),
          StringStruct('ProductName', '聚合影库'),
-         StringStruct('ProductVersion', '4.4.4')])
+         StringStruct('ProductVersion', '4.4.5')])
     ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])
   ]

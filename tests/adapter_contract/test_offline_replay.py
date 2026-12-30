@@ -51,6 +51,29 @@ class OfflineReplayTest(unittest.TestCase):
         self.assertEqual(dist, {"network": 2, "http": 2, "parse": 2, "dependency": 1},
                          f"四类分布不符：{dist}")
 
+    def test_error_class_summary_matches_results(self) -> None:
+        summary = self.report["errorClass_summary"]
+        self.assertEqual(sum(summary["counts"].values()), len(self.report["results"]))
+        self.assertEqual(summary["counts"], self.report["errorClass_distribution"])
+        self.assertEqual(len(summary["failures"]), len(self.report["results"]))
+        for item in summary["failures"]:
+            self.assertIn(item["errorClass"], ERROR_CLASSES)
+            self.assertTrue(item["source_id"], "每条失败要能定位到样本")
+            self.assertTrue(item["stage"], "每条失败要能定位到环节")
+
+    def test_parse_sample_is_not_dependency(self) -> None:
+        """负向回归：结构类坏样本必须判 parse，不能落兜底 dependency。"""
+        sample = {
+            "id": "parse-empty-catalog",
+            "stage": "homepage",
+            "exception_type": "RuntimeError",
+            "error": "目录为空",
+            "expected": {"errorClass": "parse"},
+        }
+        result = evidence.replay_sample(sample)
+        self.assertEqual(result["errorClass"], "parse", result)
+        self.assertNotEqual(result["errorClass"], "dependency", result)
+
     def test_every_class_is_in_enum(self) -> None:
         for sample in self.samples:
             self.assertIn(sample["expected"]["errorClass"], ERROR_CLASSES, sample["id"])

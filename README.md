@@ -249,7 +249,7 @@ ui ──► catalog ──► sources（适配器）──► net（HTTP / HLS 
 ### 测试与静态门禁
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v      # 89 个用例，含 tests\adapter_contract
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v      # 全量用例，含 tests\adapter_contract
 .\.venv\Scripts\python.exe scripts\static_gate.py
 .\.venv\Scripts\python.exe juhe_app.py --self-test
 ```
@@ -257,7 +257,7 @@ ui ──► catalog ──► sources（适配器）──► net（HTTP / HLS 
 静态门禁会检查运行时代码可编译、`subprocess` 调用带无窗口参数、运行时代码不写死
 本机绝对路径，以及 Git 不跟踪 exe/zip/db/构建目录。
 
-### 片源契约体检（4.4.4）
+### 片源契约体检（4.4.5）
 
 改完适配器、或怀疑"某个片源坏了"时，用命令行把四个环节逐一打一遍，失败会落到
 具体环节，而不是笼统的"搜索失败"：
@@ -277,6 +277,11 @@ ui ──► catalog ──► sources（适配器）──► net（HTTP / HLS 
 1 = 运行出错。"下载链路"只取第一段媒体（HLS 首个分片 / 直链前 64KB）验证可达，
 不整集下载。
 
+报告和 `--offline` / `--replay` 输出都带同一个 `errorClass_summary`：`counts` 给出
+`network / http / parse / dependency` 四类各有多少个失败环节，`failures` 逐条列出
+失败落在哪个片源/样本、哪个环节。界面错误文案也直接由同一套 `errorClass` 派生，
+不会再出现“界面说超时、报告说 network”的两套说法。
+
 `tests\adapter_contract\` 是同一套环节判定的离线回归：用假适配器把首页、搜索、封面、
 详情、播放解析、下载逐个弄坏，验证失败确实归到对应环节、且一个环节坏掉不会连累后面
 的环节（用来区分"站点改版"和"网络抖了一下"）。荔枝接口的瞬时 TLS 断连（SSL EOF）在
@@ -286,7 +291,7 @@ ui ──► catalog ──► sources（适配器）──► net（HTTP / HLS 
 
 ## 八、版本与许可
 
-当前版本 **4.4.4**，发布于 2026-12-30。历史版本与资产见
+当前版本 **4.4.5**，发布于 2026-12-31。历史版本与资产见
 [GitHub Releases](https://github.com/AsherHuangDong/juhe-movie/releases)。
 
 本仓库未采用 OSI 开源许可证。源码公开仅供学习参考；个人可在本地安装和使用，

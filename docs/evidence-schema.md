@@ -67,6 +67,7 @@ JSON Schema。只规定证据形态与分类口径，**不改变片源适配器�
 | `deep` | bool | 是否深检（跑播放解析与下载链路） |
 | `rows` | array | 片源行数组，结构见 2.2 |
 | `load_errors` | object | 适配器模块导入失败记录（`kind -> 错误文本`）；无失败为 `{}` |
+| `errorClass_summary` | object | 报告级四类计数与逐环节失败清单，结构见 2.6 |
 | `diff` | object | 可选，与基线比对结果：`regressions / fixed / appeared` |
 
 ### 2.2 片源行（row）
@@ -107,6 +108,7 @@ JSON Schema。只规定证据形态与分类口径，**不改变片源适配器�
 | `sample_count` | int | 回放样本数 |
 | `results` | array | 逐条回放结果，结构见下 |
 | `errorClass_distribution` | object | 四类计数键值：`network / http / parse / dependency` |
+| `errorClass_summary` | object | 与在线报告同结构的四类计数与失败清单，见 2.6 |
 | `ok` | bool | 全部样本分类与期望一致才为 `true` |
 
 回放结果条目：
@@ -124,8 +126,25 @@ JSON Schema。只规定证据形态与分类口径，**不改变片源适配器�
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
+| `mode` | string | 固定 `"offline"` |
 | `kinds` | int | 已注册适配器种类数 |
-| `load_errors` | object | 适配器导入失败记录，同 2.1 |
+| `load_errors` | object | 适配器导入失败记录，同 2.1；导入失败按 `dependency` 计入汇总 |
+| `errorClass_summary` | object | 与在线报告同结构；无失败时四类计数全为 0，见 2.6 |
+
+### 2.6 errorClass 汇总（各输出共用）
+
+`errorClass_summary` 是三种输出（在线深检、`--offline`、`--replay`）共用的
+同一结构。`counts` 固定含四类键且全为非负整数，`failures` 逐条记录失败落在
+哪个片源/样本、哪个环节、属于哪一类；两者条数必须相等。
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `counts` | object | 固定键 `network / http / parse / dependency`，值为该类失败环节数 |
+| `failures` | array | 失败清单，每项见下表 |
+| `failures[].source_id` | string | 在线报告为片源 id；回放报告为样本 id |
+| `failures[].source_name` | string | 片源显示名；回放报告为 `离线样本` |
+| `failures[].stage` | string | 失败环节名；整体探测失败为 `probe`，导入失败为 `import` |
+| `failures[].errorClass` | string | 四类枚举之一 |
 
 ---
 
@@ -144,6 +163,35 @@ JSON Schema Draft 2020-12。在线报告、回放报告均可按本文件校验�
       "type": "string",
       "enum": ["network", "http", "parse", "dependency"],
       "description": "失败环节的互斥错误分类，不允许为空以外的其它取值"
+    },
+    "errorClassSummary": {
+      "type": "object",
+      "required": ["counts", "failures"],
+      "properties": {
+        "counts": {
+          "type": "object",
+          "required": ["network", "http", "parse", "dependency"],
+          "properties": {
+            "network": { "type": "integer", "minimum": 0 },
+            "http": { "type": "integer", "minimum": 0 },
+            "parse": { "type": "integer", "minimum": 0 },
+            "dependency": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "failures": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["source_id", "source_name", "stage", "errorClass"],
+            "properties": {
+              "source_id": { "type": "string" },
+              "source_name": { "type": "string" },
+              "stage": { "type": "string" },
+              "errorClass": { "$ref": "#/definitions/errorClass" }
+            }
+          }
+        }
+      }
     },
     "stageRow": {
       "type": "object",
@@ -211,7 +259,8 @@ JSON Schema Draft 2020-12。在线报告、回放报告均可按本文件校验�
     {
       "title": "在线深检报告",
       "type": "object",
-      "required": ["checked_at", "deep", "rows", "load_errors"],
+      "required": ["checked_at", "deep", "rows", "load_errors",
+                   "errorClass_summary"],
       "properties": {
         "checked_at": { "type": "string" },
         "deep": { "type": "boolean" },
@@ -220,6 +269,7 @@ JSON Schema Draft 2020-12。在线报告、回放报告均可按本文件校验�
           "items": { "$ref": "#/definitions/sourceRow" }
         },
         "load_errors": { "type": "object", "additionalProperties": { "type": "string" } },
+        "errorClass_summary": { "$ref": "#/definitions/errorClassSummary" },
         "diff": {
           "type": "object",
           "properties": {
@@ -235,7 +285,7 @@ JSON Schema Draft 2020-12。在线报告、回放报告均可按本文件校验�
       "title": "离线回放报告",
       "type": "object",
       "required": ["mode", "sample_count", "results",
-                   "errorClass_distribution", "ok"],
+                   "errorClass_distribution", "errorClass_summary", "ok"],
       "properties": {
         "mode": { "const": "replay" },
         "sample_count": { "type": "integer", "minimum": 0 },
@@ -253,6 +303,7 @@ JSON Schema Draft 2020-12。在线报告、回放报告均可按本文件校验�
             "dependency": { "type": "integer", "minimum": 0 }
           }
         },
+        "errorClass_summary": { "$ref": "#/definitions/errorClassSummary" },
         "ok": { "type": "boolean" }
       },
       "additionalProperties": true

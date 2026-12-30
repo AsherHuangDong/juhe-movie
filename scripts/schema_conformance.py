@@ -30,11 +30,12 @@ from juhe.evidence import ERROR_CLASSES, load_fixtures, replay_fixtures  # noqa:
 
 STAGE_NAMES = ("homepage", "search", "cover", "detail", "resolve", "download")
 ROW_STAGES = {"ok", "skipped", "contract", "probe", *STAGE_NAMES}
-CONTRACT_REQUIRED = ("checked_at", "deep", "rows", "load_errors")
+CONTRACT_REQUIRED = ("checked_at", "deep", "rows", "load_errors", "errorClass_summary")
 ROW_REQUIRED = ("source_id", "name", "ok", "partial", "stage", "error",
                  "errorClass", "stages", "contract")
 STAGE_REQUIRED = ("ok", "ms", "error", "errorClass")
-REPLAY_REQUIRED = ("mode", "sample_count", "results", "errorClass_distribution", "ok")
+REPLAY_REQUIRED = ("mode", "sample_count", "results", "errorClass_distribution",
+                   "errorClass_summary", "ok")
 FIXTURE_REQUIRED = ("schema_version", "id", "stage", "exception_type", "error",
                      "url", "expected")
 
@@ -72,6 +73,50 @@ def _valid_class(value: Any) -> bool:
     return value == "" or value in ERROR_CLASSES
 
 
+def validate_error_class_summary(payload: dict, rep: Report, prefix: str,
+                                 expected: List[Tuple[str, str]] | None = None) -> None:
+    """校验四类计数与逐环节失败清单；expected 为 (stage, errorClass) 交叉账。"""
+    summary = payload.get("errorClass_summary")
+    rep.check(f"{prefix}-summary-shape", isinstance(summary, dict),
+              "errorClass_summary 为对象")
+    if not isinstance(summary, dict):
+        return
+    counts = summary.get("counts")
+    rep.check(f"{prefix}-summary-counts", isinstance(counts, dict) and
+              all(k in counts for k in ERROR_CLASSES),
+              "errorClass_summary.counts 含四类计数键")
+    if isinstance(counts, dict):
+        rep.check(f"{prefix}-summary-counts-int",
+                  all(isinstance(counts.get(k), int) and counts.get(k, 0) >= 0
+                      for k in ERROR_CLASSES),
+                  "四类计数为非负整数")
+    failures = summary.get("failures")
+    rep.check(f"{prefix}-summary-failures", isinstance(failures, list),
+              "errorClass_summary.failures 为数组")
+    if not isinstance(failures, list):
+        return
+    if isinstance(counts, dict):
+        rep.check(f"{prefix}-summary-sum",
+                  sum(counts.get(k, 0) for k in ERROR_CLASSES) == len(failures),
+                  "四类计数之和等于失败环节条数")
+    for idx, item in enumerate(failures):
+        tag = f"{prefix}-summary-f{idx}"
+        rep.check(f"{tag}-shape", isinstance(item, dict), "失败清单项为对象")
+        if not isinstance(item, dict):
+            continue
+        rep.check(f"{tag}-class", item.get("errorClass") in ERROR_CLASSES,
+                  f"失败清单分类属于四类（当前 {item.get('errorClass')!r}）")
+        rep.check(f"{tag}-stage", bool(item.get("stage")), "失败清单 stage 非空")
+        rep.check(f"{tag}-source", bool(item.get("source_id")),
+                  "失败清单 source_id 非空")
+    if expected is not None:
+        actual = [(str(item.get("stage") or ""), str(item.get("errorClass") or ""))
+                  for item in failures if isinstance(item, dict)]
+        rep.check(f"{prefix}-summary-cross",
+                  sorted(actual) == sorted(expected),
+                  "汇总失败清单与各环节行逐条一致")
+
+
 def validate_contract(payload: dict, rep: Report, prefix: str) -> None:
     """校验一份契约体检报告（在线深检 / 离线注册表之外的 rows 结构）。"""
     for key in CONTRACT_REQUIRED:
@@ -81,6 +126,7 @@ def validate_contract(payload: dict, rep: Report, prefix: str) -> None:
     rows = payload.get("rows")
     rep.check(f"{prefix}-rows-list", isinstance(rows, list), "rows 为数组")
     if not isinstance(rows, list):
+        validate_error_class_summary(payload, rep, prefix, [])
         return
 
     for idx, row in enumerate(rows):
@@ -117,6 +163,21 @@ def validate_contract(payload: dict, rep: Report, prefix: str) -> None:
                 rep.check(f"{stag}-ok-class", info.get("errorClass", "") == "",
                           "成功环节 errorClass 为空串")
 
+    expected: List[Tuple[str, str]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        found = False
+        for sname, info in (row.get("stages") or {}).items():
+            if not isinstance(info, dict) or info.get("skipped") or info.get("ok"):
+                continue
+            found = True
+            expected.append((str(sname), str(info.get("errorClass") or "")))
+        if not found and row.get("errorClass"):
+            expected.append((str(row.get("stage") or "probe"),
+                             str(row.get("errorClass") or "")))
+    validate_error_class_summary(payload, rep, prefix, expected)
+
 
 def validate_replay(rep_payload: dict, rep: Report, prefix: str) -> None:
     for key in REPLAY_REQUIRED:
@@ -125,9 +186,13 @@ def validate_replay(rep_payload: dict, rep: Report, prefix: str) -> None:
     results = rep_payload.get("results")
     rep.check(f"{prefix}-results-list", isinstance(results, list), "results 为数组")
     if not isinstance(results, list):
+        validate_error_class_summary(rep_payload, rep, prefix, [])
         return
     rep.check(f"{prefix}-count", rep_payload.get("sample_count") == len(results),
               f"sample_count={rep_payload.get('sample_count')} 与条目数 {len(results)} 一致")
+    expected = [(str(item.get("stage") or ""), str(item.get("errorClass") or ""))
+                for item in results if isinstance(item, dict)]
+    validate_error_class_summary(rep_payload, rep, prefix, expected)
     dist = rep_payload.get("errorClass_distribution")
     rep.check(f"{prefix}-dist-keys", isinstance(dist, dict) and
               all(k in (dist or {}) for k in ERROR_CLASSES),

@@ -29,8 +29,12 @@ if str(ROOT) not in sys.path:
 
 from juhe import config  # noqa: E402
 from juhe.domain import Source  # noqa: E402
-from juhe.evidence import replay_fixtures  # noqa: E402
-from juhe.health import STAGE_NAMES, health_text, probe_source  # noqa: E402
+from juhe.evidence import (  # noqa: E402
+    ERROR_CLASSES, classify_error, replay_fixtures, summarize_error_classes,
+)
+from juhe.health import (  # noqa: E402
+    STAGE_NAMES, error_class_summary, health_text, probe_source,
+)
 from juhe.sites import (  # noqa: E402
     active_sources, adapter_for, describe_registry, known_kinds, load_errors, load_all,
 )
@@ -54,7 +58,14 @@ def offline_registry_report() -> dict:
         cls = sites_base.KINDS[kind]
         adapter = cls(Source(kind, kind, "https://example.com", kind))
         rows.append({"kind": kind, "domains": list(cls.domains), "contract": adapter.contract()})
-    return {"rows": rows, "load_errors": load_errors(), "registry": describe_registry()}
+    import_errors = load_errors()
+    summary = summarize_error_classes([
+        {"source_id": str(kind), "source_name": str(kind), "stage": "import",
+         "errorClass": classify_error(RuntimeError(str(error)))}
+        for kind, error in import_errors.items()
+    ])
+    return {"rows": rows, "load_errors": import_errors,
+            "registry": describe_registry(), "errorClass_summary": summary}
 
 
 def render_md(payload: dict) -> str:
@@ -73,6 +84,21 @@ def render_md(payload: dict) -> str:
         bad_names = "/".join(STAGE_NAMES.get(n, n) for n in failed_stages(r)) or "—"
         lines.append(f"| {r['name']}（{r['source_id']}） | {health_text(r)} | {bad_names} "
                      f"| {r['items']} | {r['episodes']} | {r['latency_ms']} ms |")
+    summary = payload.get("errorClass_summary") or summarize_error_classes([])
+    counts = summary.get("counts") or {}
+    lines.append("")
+    lines.append("## errorClass 汇总")
+    lines.append("")
+    lines.append("- " + " / ".join(f"{name} {int(counts.get(name, 0))}"
+                                   for name in ERROR_CLASSES))
+    failures = summary.get("failures") or []
+    if failures:
+        for item in failures:
+            source = item.get("source_name") or item.get("source_id") or "?"
+            stage = STAGE_NAMES.get(item.get("stage"), item.get("stage") or "?")
+            lines.append(f"- {source} · {stage} → `{item.get('errorClass')}`")
+    else:
+        lines.append("- 没有失败环节。")
     lines.append("")
     for r in payload["rows"]:
         lines.append(f"## {r['name']}（{r['source_id']}）")
@@ -151,7 +177,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.offline:
         info = offline_registry_report()
-        print(json.dumps({"kinds": len(info["rows"]), "load_errors": info["load_errors"]},
+        print(json.dumps({"mode": "offline", "kinds": len(info["rows"]),
+                          "load_errors": info["load_errors"],
+                          "errorClass_summary": info["errorClass_summary"]},
                          ensure_ascii=False, indent=2))
         return 0 if not info["load_errors"] else 2
 
@@ -183,6 +211,7 @@ def main(argv: list[str] | None = None) -> int:
         "deep": not args.no_deep,
         "rows": rows,
         "load_errors": load_errors(),
+        "errorClass_summary": error_class_summary(rows),
     }
     if args.baseline and Path(args.baseline).exists():
         payload["diff"] = compare(rows, json.loads(Path(args.baseline).read_text(encoding="utf-8")))
@@ -201,6 +230,9 @@ def main(argv: list[str] | None = None) -> int:
         print("\n新坏的环节：")
         for item in payload["diff"]["regressions"]:
             print(f"  - {item['source_id']}：{STAGE_NAMES.get(item['stage'], item['stage'])}")
+    counts = payload["errorClass_summary"]["counts"]
+    print("\nerrorClass 汇总：" + " / ".join(
+        f"{name}={counts.get(name, 0)}" for name in ERROR_CLASSES))
     print(f"\n报告已写入：{out_dir / ('contract-' + stamp + '.md')}")
     return 0 if not bad_sources else 2
 

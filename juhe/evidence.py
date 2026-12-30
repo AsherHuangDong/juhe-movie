@@ -17,7 +17,7 @@ import json
 import re
 import socket
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 ERROR_CLASSES = ("network", "http", "parse", "dependency")
 
@@ -140,6 +140,31 @@ def ensure_classified(exc: BaseException) -> BaseException:
     return exc
 
 
+def summarize_error_classes(failures: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
+    """汇总失败环节：四类计数 + 每条失败落在哪个环节。
+
+    ``failures`` 的每一项至少要有 ``stage`` 和 ``errorClass``；``source_id`` /
+    ``source_name`` 可选。分类不在四类枚举内的项直接忽略，保证汇总与环节行
+    使用同一套互斥分类。
+    """
+    counts = {name: 0 for name in ERROR_CLASSES}
+    rows: List[Dict[str, str]] = []
+    for item in failures or []:
+        if not isinstance(item, dict):
+            continue
+        error_class = str(item.get("errorClass") or "")
+        if error_class not in ERROR_CLASSES:
+            continue
+        counts[error_class] += 1
+        rows.append({
+            "source_id": str(item.get("source_id") or ""),
+            "source_name": str(item.get("source_name") or ""),
+            "stage": str(item.get("stage") or ""),
+            "errorClass": error_class,
+        })
+    return {"counts": counts, "failures": rows}
+
+
 # ---------------------------------------------------------------- 脱敏工具
 
 def redact_url(url: str) -> str:
@@ -231,10 +256,16 @@ def replay_fixtures(fixture_dir: Path) -> Dict[str, Any]:
     by_class: Dict[str, int] = {}
     for r in results:
         by_class[r["errorClass"]] = by_class.get(r["errorClass"], 0) + 1
+    summary = summarize_error_classes([
+        {"source_id": r["id"], "source_name": "离线样本",
+         "stage": r["stage"], "errorClass": r["errorClass"]}
+        for r in results
+    ])
     return {
         "mode": "replay",
         "sample_count": len(results),
         "results": results,
         "errorClass_distribution": {k: by_class.get(k, 0) for k in ERROR_CLASSES},
+        "errorClass_summary": summary,
         "ok": all(r["ok"] for r in results),
     }
