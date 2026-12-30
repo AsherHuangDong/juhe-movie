@@ -18,7 +18,7 @@ if ROOT not in sys.path:
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from juhe import applog
-from juhe.domain import PlaySpec
+from juhe.domain import CatalogItem, PlaySpec
 from juhe.downloads import DownloadManager
 from juhe.errors import humanize_error
 
@@ -123,6 +123,53 @@ class DownloadsBannerTest(unittest.TestCase):
         self.assertIn("目标目录不可写", page.error_title.text())
         self.assertIn("详情 / 日志", page.btn_error_detail.text())
         page.deleteLater()
+        app.processEvents()
+
+
+class R8UiRegressionTest(unittest.TestCase):
+    def test_two_line_title_stopped_progress_and_full_path_tooltip(self) -> None:
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication([])
+        from juhe.ui.pages import DownloadsPage
+        from juhe.ui.widgets import PosterCard
+
+        long_title = "重生后我在长安开了一家很大的连锁客栈"
+        card = PosterCard(CatalogItem(
+            title=long_title, url="https://example.invalid/work/1", sub="30 集",
+            source_id="fake-a", source_name="示例片源 A", kind="fake"))
+        self.assertTrue(card.title_label.wordWrap())
+        self.assertEqual(card.title_label.text(), long_title)
+        self.assertGreaterEqual(card.title_label.height(),
+                                card.title_label.fontMetrics().lineSpacing() * 2)
+        self.assertLessEqual(card.cover._placeholder_px, 16)
+
+        path = r"C:\Users\Public\下载\重生客栈-08.mp4"
+        page = DownloadsPage(_NoPersistManager(_settings(tempfile.gettempdir()), catalog=None))
+        page.refresh([
+            {"id": 1, "title": "失败样本-1", "state": "fail", "pct": 72.0,
+             "speed_text": "", "eta_text": "失败", "dest": "", "detail": "HTTP 403"},
+            {"id": 2, "title": "取消样本-2", "state": "cancel", "pct": 40.0,
+             "speed_text": "", "eta_text": "已取消", "dest": "", "detail": "已取消"},
+            {"id": 3, "title": "完成样本-3", "state": "done", "pct": 100.0,
+             "speed_text": "", "eta_text": "已完成", "dest": path, "detail": "已完成"},
+        ])
+        failed = page.table.cellWidget(0, 2)
+        cancelled = page.table.cellWidget(1, 2)
+        completed = page.table.cellWidget(2, 2)
+        self.assertEqual(failed.label.text(), "已停止（72%）")
+        self.assertEqual(failed.bar.value(), 72)
+        self.assertIn("#b45b65", failed.bar.styleSheet())
+        self.assertEqual(cancelled.label.text(), "已停止（40%）")
+        self.assertIn("#7d8797", cancelled.bar.styleSheet())
+        self.assertEqual(completed.label.text(), "100%")
+        file_item = page.table.item(2, 5)
+        self.assertEqual(file_item.text(), path)
+        self.assertEqual(file_item.toolTip(), path)
+        self.assertEqual(file_item.data(Qt.UserRole), path)
+        page.deleteLater()
+        card.deleteLater()
         app.processEvents()
 
 

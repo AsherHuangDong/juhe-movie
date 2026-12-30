@@ -35,8 +35,8 @@ from .error_view import ErrorDialog, incident, log_link_html
 from .layout import FlowWidget
 from .library_health import LibraryHealthDialog, PassportDialog
 from .theme import C
-from .widgets import (CoverLabel, ElidedLabel, PosterCard, SearchEdit, SectionHeader, chip, ghost,
-                      link_action, primary)
+from .widgets import (CoverLabel, DownloadProgressCell, ElidedLabel, PosterCard, SearchEdit,
+                      SectionHeader, chip, ghost, link_action, primary)
 
 MAX_CARDS = 24
 
@@ -561,7 +561,14 @@ class DiscoverPage(QWidget):
         width = width - 56 if width > 200 else 1040
         cols = max(1, int((width + 12) // 164))
         rows = max(1, (count + cols - 1) // cols)
-        need = rows * 252 + max(0, rows - 1) * 14 + 4
+        card_h = 0
+        for i in range(count):
+            item = flow._flow.itemAt(i)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                card_h = max(card_h, widget.sizeHint().height())
+        card_h = card_h or 252
+        need = rows * card_h + max(0, rows - 1) * 14 + 4
         flow.setFixedHeight(need)
 
     def resizeEvent(self, ev) -> None:  # noqa: N802
@@ -1594,9 +1601,13 @@ class DownloadsPage(QWidget):
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setShowGrid(False)
+        self.table.setTextElideMode(Qt.ElideMiddle)
+        self.table.verticalHeader().setDefaultSectionSize(34)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        for i, wdt in ((1, 160), (2, 76), (3, 92), (4, 82), (5, 240)):
+        for i, wdt in ((1, 160), (2, 128), (3, 92), (4, 82), (5, 300)):
             self.table.setColumnWidth(i, wdt)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._row_menu)
         self.table.doubleClicked.connect(self._open_selected)
         root.addWidget(self.table, 1)
 
@@ -1629,10 +1640,14 @@ class DownloadsPage(QWidget):
                 label = str(job.get("error_title") or job.get("detail") or "下载失败")
             self._set(row, 0, str(job["title"]))
             self._set(row, 1, label)
-            self._set(row, 2, f"{float(job['pct']):.0f}%")
+            self.table.setCellWidget(
+                row, 2, DownloadProgressCell(float(job["pct"]), state))
             self._set(row, 3, str(job.get("speed_text") or "—"))
             self._set(row, 4, str(job.get("eta_text") or "—"))
-            self._set(row, 5, str(job.get("dest") or job.get("detail") or ""))
+            file_path = str(job.get("dest") or "")
+            file_text = file_path or str(job.get("detail") or "")
+            self._set(row, 5, file_text, tooltip=file_path or file_text,
+                      data=file_path or None)
             if state == "done":
                 color = QColor(C["ok"])
             elif state in ("fail", "cancel"):
@@ -1678,10 +1693,45 @@ class DownloadsPage(QWidget):
             )
         ErrorDialog(self, info, log, str(job.get("title") or "")).exec()
 
-    def _set(self, row: int, col: int, text: str) -> None:
+    def _set(self, row: int, col: int, text: str, tooltip: Optional[str] = None,
+             data: Optional[str] = None) -> None:
         item = QTableWidgetItem(text)
-        item.setToolTip(text)
+        item.setToolTip(text if tooltip is None else tooltip)
+        if data is not None:
+            item.setData(Qt.UserRole, data)
         self.table.setItem(row, col, item)
+
+    def _job_at_row(self, row: int) -> Optional[dict]:
+        if not (0 <= row < len(self._rows)):
+            return None
+        wanted = self._rows[row]
+        for job in self.manager.snapshot():
+            if int(job.get("id", -1)) == wanted:
+                return job
+        return None
+
+    def _row_menu(self, pos) -> None:
+        """文件列右键：复制完整路径（悬浮也显示全文）。"""
+        idx = self.table.indexAt(pos)
+        if not idx.isValid():
+            return
+        row = idx.row()
+        job = self._job_at_row(row)
+        if job is None:
+            return
+        self.table.selectRow(row)
+        path = str(job.get("dest") or "")
+        menu = QMenu(self)
+        act_copy = menu.addAction("复制路径")
+        act_copy.setEnabled(bool(path))
+        act_open = menu.addAction("打开所在文件夹")
+        act_open.setEnabled(bool(path and os.path.exists(path)))
+        chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
+        if chosen is act_copy and path:
+            QGuiApplication.clipboard().setText(path)
+            self.toast.emit("已复制完整路径")
+        elif chosen is act_open and path:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(path)))
 
     def _selected_ids(self) -> List[int]:
         ids = []

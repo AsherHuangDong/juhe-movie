@@ -7,7 +7,8 @@ from typing import Optional
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap)
 from PySide6.QtWidgets import (QAbstractButton, QFrame, QHBoxLayout, QLabel, QLineEdit,
-                               QPushButton, QSizePolicy, QToolButton, QVBoxLayout, QWidget)
+                               QProgressBar, QPushButton, QSizePolicy, QToolButton, QVBoxLayout,
+                               QWidget)
 
 from . import images
 from .theme import C
@@ -95,6 +96,7 @@ class CoverLabel(QWidget):
         self._w, self._h, self._r = w, h, radius
         self._pm: Optional[QPixmap] = None
         self._text = ""
+        self._placeholder_px = max(12, min(16, int(min(w, h) * 0.10)))
         self.setFixedSize(w, h)
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
 
@@ -129,7 +131,10 @@ class CoverLabel(QWidget):
             grad = QColor(C["panel_hi"])
             p.fillRect(0, 0, self._w, self._h, grad)
             p.setPen(QPen(QColor(C["text_mute"])))
-            f = QFont("Microsoft YaHei UI", 22)
+            # 占位字不再用固定 22pt：150% 缩放下会压住标题区。
+            self._placeholder_px = max(12, min(16, int(min(self._w, self._h) * 0.10)))
+            f = QFont("Microsoft YaHei UI")
+            f.setPixelSize(self._placeholder_px)
             p.setFont(f)
             p.drawText(QRectF(0, 0, self._w, self._h), Qt.AlignCenter, self._text or "影")
         p.end()
@@ -180,13 +185,15 @@ class PosterCard(QAbstractButton):
 
         title = QLabel(item.title or "未命名")
         self.title_label = title
-        title.setWordWrap(False)
-        title.setFixedHeight(20)
+        title.setWordWrap(True)
+        title.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        title.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        fm = title.fontMetrics()
+        # 标题最多占两行；不预先 elide，避免出现“重生后我在长安开了…”这种半截标题。
+        title.setFixedHeight(fm.lineSpacing() * 2 + 4)
         title.setStyleSheet(f"color:{C['text']}; font-size:12px; font-weight:600;")
         title.setProperty("copyText", item.title or "未命名")
         title.setToolTip(item.title or "")
-        fm = title.fontMetrics()
-        title.setText(fm.elidedText(item.title or "未命名", Qt.ElideRight, card_w - 22))
         lay.addWidget(title)
 
         sub = QLabel(item.sub or item.source_name or "")
@@ -247,6 +254,70 @@ class PosterCard(QAbstractButton):
         self.update()
         super().focusOutEvent(ev)
 
+
+
+class DownloadProgressCell(QWidget):
+    """下载进度单元格：失败/取消后不再保留“还在下”的蓝条，改灰红并写“已停止（N%）”。"""
+
+    def __init__(self, pct: float = 0.0, state: str = "wait", parent=None) -> None:
+        super().__init__(parent)
+        self.state = state
+        self.pct = pct
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(2, 2, 2, 2)
+        lay.setSpacing(2)
+        self.label = QLabel("")
+        self.label.setStyleSheet("font-size:11px; background:transparent;")
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 100)
+        self.bar.setValue(max(0, min(100, round(float(pct)))))
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(4)
+        lay.addWidget(self.label)
+        lay.addWidget(self.bar)
+        self.set_state(pct, state)
+
+    def set_state(self, pct: float, state: str) -> None:
+        self.state = str(state or "wait")
+        self.pct = max(0.0, min(100.0, float(pct or 0.0)))
+        value = int(round(self.pct))
+        if self.state in ("fail", "cancel"):
+            self.label.setText(f"已停止（{value}%）")
+            # 失败 = 灰红；取消 = 中性灰。两者都不再使用“下载中”的蓝色。
+            chunk = "#b45b65" if self.state == "fail" else "#7d8797"
+            color = C["err"] if self.state == "fail" else C["text_dim"]
+            tip = f"已停止在 {value}%，不会继续下载"
+        elif self.state == "done":
+            self.label.setText("100%")
+            chunk = C["ok"]
+            color = C["ok"]
+            tip = "已完成 100%"
+        elif self.state == "pause":
+            self.label.setText(f"已暂停（{value}%）")
+            chunk = "#7d8797"
+            color = C["text_dim"]
+            tip = f"已暂停在 {value}%"
+        elif self.state == "run":
+            self.label.setText(f"{value}%")
+            chunk = C["accent"]
+            color = C["accent_hi"]
+            tip = f"下载中 {value}%"
+        elif self.state == "wait":
+            self.label.setText("排队")
+            chunk = "#566176"
+            color = C["text_mute"]
+            tip = "等待开始"
+        else:
+            self.label.setText(f"{value}%")
+            chunk = C["accent"]
+            color = C["text_dim"]
+            tip = f"{value}%"
+        self.label.setStyleSheet(f"font-size:11px; color:{color}; background:transparent;")
+        self.bar.setValue(value)
+        self.bar.setStyleSheet(
+            f"QProgressBar{{background:#232b39;border:none;border-radius:2px;}}"
+            f"QProgressBar::chunk{{background:{chunk};border-radius:2px;}}")
+        self.setToolTip(tip)
 
 
 class SectionHeader(QWidget):
