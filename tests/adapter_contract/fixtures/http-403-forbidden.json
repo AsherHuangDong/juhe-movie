@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "id": "http-403-forbidden",
+  "source_id": "sample-placeholder",
+  "stage": "detail",
+  "exception_type": "HTTPError",
+  "error": "requests.exceptions.HTTPError: 接口 HTTP 403：forbidden（需要会话或站点限制访问）",
+  "url": "https://example.invalid/detail/1",
+  "expected": { "errorClass": "http" },
+  "redaction": "详情路径为占位；未保存任何 Cookie、会话头或签名参数"
+}

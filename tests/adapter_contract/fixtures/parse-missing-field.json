@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "id": "parse-missing-field",
+  "source_id": "sample-placeholder",
+  "stage": "detail",
+  "exception_type": "KeyError",
+  "error": "KeyError: 'videoUrl'（集页里没有 video_id，站点结构可能变了）",
+  "url": "https://example.invalid/detail/1/ep-1",
+  "expected": { "errorClass": "parse" },
+  "redaction": "页面路径为占位；未保存任何隐私字段或会话信息"
+}

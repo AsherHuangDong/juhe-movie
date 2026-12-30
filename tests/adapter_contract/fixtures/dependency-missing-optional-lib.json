@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "id": "dependency-missing-optional-lib",
+  "source_id": "sample-placeholder",
+  "stage": "homepage",
+  "exception_type": "ModuleNotFoundError",
+  "error": "ModuleNotFoundError: No module named 'Crypto'（可选第三方库未安装，适配器无法解密封面）",
+  "url": "https://example.invalid/latest",
+  "expected": { "errorClass": "dependency" },
+  "redaction": "仅记录缺失的可选依赖名；不含站点地址、会话或任何凭证"
+}

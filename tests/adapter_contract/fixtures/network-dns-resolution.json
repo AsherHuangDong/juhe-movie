@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "id": "network-dns-resolution",
+  "source_id": "sample-placeholder",
+  "stage": "search",
+  "exception_type": "ConnectionError",
+  "error": "requests.exceptions.ConnectionError: Could not resolve host: example.invalid",
+  "url": "https://example.invalid/search",
+  "expected": { "errorClass": "network" },
+  "redaction": "域名与查询参数已替换为 RFC 2606 占位域；样本不含 Cookie、token、签名或会话标识"
+}

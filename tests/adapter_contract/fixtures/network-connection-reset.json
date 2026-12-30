@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "id": "network-connection-reset",
+  "source_id": "sample-placeholder",
+  "stage": "homepage",
+  "exception_type": "ConnectionError",
+  "error": "requests.exceptions.ConnectionError: HTTPConnectionPool(host='example.invalid', port=443): ConnectionResetError: [WinError 10054] 远程主机强迫关闭了一个现有的连接",
+  "url": "https://example.invalid/latest",
+  "expected": { "errorClass": "network" },
+  "redaction": "域名已替换为占位域；无 Cookie、token、签名或隐私查询参数"
+}

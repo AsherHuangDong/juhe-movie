@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "id": "http-502-bad-gateway",
+  "source_id": "sample-placeholder",
+  "stage": "download",
+  "exception_type": "RuntimeError",
+  "error": "RuntimeError: 媒体地址 HTTP 502：bad gateway（首个分片网关返回错误）",
+  "url": "https://example.invalid/media/playlist.m3u8",
+  "expected": { "errorClass": "http" },
+  "redaction": "分片地址为占位；无 token、签名或防盗链参数"
+}

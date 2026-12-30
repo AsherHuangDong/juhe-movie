@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "id": "parse-json-decode",
+  "source_id": "sample-placeholder",
+  "stage": "resolve",
+  "exception_type": "JSONDecodeError",
+  "error": "json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)（接口返回了 HTML 页面而不是 JSON）",
+  "url": "https://example.invalid/api/play",
+  "expected": { "errorClass": "parse" },
+  "redaction": "接口路径为占位；无请求头、Cookie 或签名参数"
+}

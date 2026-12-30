@@ -21,6 +21,7 @@ import requests
 
 from .config import HEALTH_FILE
 from .domain import Source
+from .evidence import classify_error
 from .sites import adapter_for
 
 STAGE_NAMES = {
@@ -69,13 +70,14 @@ def _run_stage(stages: Dict[str, dict], name: str,
                fn: Callable[[], dict]) -> dict:
     """执行一个体检阶段并记录耗时；异常写进本阶段，不向上抛。"""
     started = time.time()
-    row: Dict[str, object] = {"ok": False, "ms": 0, "error": ""}
+    row: Dict[str, object] = {"ok": False, "ms": 0, "error": "", "errorClass": ""}
     try:
         row.update(fn() or {})
         row["ok"] = True
     except Exception as exc:  # noqa: BLE001
         row["ok"] = False
         row["error"] = f"{type(exc).__name__}: {exc}"[:300]
+        row["errorClass"] = classify_error(exc)
     row["ms"] = int((time.time() - started) * 1000)
     stages[name] = row
     return row
@@ -153,6 +155,7 @@ def probe_source(source: Source, deep: bool = False) -> dict:
         "latency_ms": 0,
         "stage": "contract",
         "error": "",
+        "errorClass": "",
         "items": 0,
         "episodes": 0,
         "stages": stages,
@@ -163,7 +166,8 @@ def probe_source(source: Source, deep: bool = False) -> dict:
         row["contract"] = adapter.contract()
     except Exception as exc:  # noqa: BLE001
         _run_stage(stages, "homepage", lambda: (_ for _ in ()).throw(exc))
-        row.update(stage="contract", error=f"{type(exc).__name__}: {exc}"[:300])
+        row.update(stage="contract", error=f"{type(exc).__name__}: {exc}"[:300],
+                   errorClass=classify_error(exc))
         row["latency_ms"] = int((time.time() - started) * 1000)
         return row
 
@@ -284,12 +288,14 @@ def probe_source(source: Source, deep: bool = False) -> dict:
     row["partial"] = bool(failed and passed)
     if failed:
         row["stage"] = failed[0][0]
+        row["errorClass"] = str(failed[0][1].get("errorClass") or "")
         row["error"] = "；".join(
             f"{STAGE_NAMES.get(name, name)}：{str(v.get('error') or '失败')[:180]}"
             for name, v in failed)
     else:
         row["stage"] = "ok" if active else "skipped"
         row["error"] = ""
+        row["errorClass"] = ""
     row["latency_ms"] = int((time.time() - started) * 1000)
     return row
 
@@ -311,6 +317,7 @@ def probe_sources(sources: List[Source], deep: bool = False,
                     "partial": False, "checked_at": time.time(), "latency_ms": 0,
                     "stage": "probe",
                     "error": f"{type(exc).__name__}: {exc}"[:300],
+                    "errorClass": classify_error(exc),
                     "items": 0, "episodes": 0, "stages": {}, "contract": {},
                 }
     return rows

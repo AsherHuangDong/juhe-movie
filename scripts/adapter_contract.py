@@ -29,6 +29,7 @@ if str(ROOT) not in sys.path:
 
 from juhe import config  # noqa: E402
 from juhe.domain import Source  # noqa: E402
+from juhe.evidence import replay_fixtures  # noqa: E402
 from juhe.health import STAGE_NAMES, health_text, probe_source  # noqa: E402
 from juhe.sites import (  # noqa: E402
     active_sources, adapter_for, describe_registry, known_kinds, load_errors, load_all,
@@ -91,7 +92,8 @@ def render_md(payload: dict) -> str:
                     bits.append(f"{info.get('episodes')} 集")
                 lines.append(f"- {label}：正常（{'，'.join(bits)}）")
             else:
-                lines.append(f"- {label}：**失败** {str(info.get('error') or '')[:200]}")
+                lines.append(f"- {label}：**失败** [{info.get('errorClass') or '?'}] "
+                             f"{str(info.get('error') or '')[:200]}")
         if r.get("error"):
             lines.append(f"- 备注：{r['error'][:300]}")
         lines.append("")
@@ -133,9 +135,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--source", action="append", default=[], help="只查这些片源 id（可重复）")
     ap.add_argument("--no-deep", action="store_true", help="不跑播放解析与下载链路")
     ap.add_argument("--offline", action="store_true", help="只查注册表契约，不出网")
+    ap.add_argument("--replay", action="store_true",
+                    help="离线回放 fixtures 下的脱敏故障样本，不出网")
+    ap.add_argument("--fixtures", default="", help="故障样本目录（默认 tests\\adapter_contract\\fixtures）")
     ap.add_argument("--baseline", default="", help="上一次的 contract.json，用来比对环节回归")
     ap.add_argument("--out", default="", help="报告目录（默认 scripts\\contract-reports）")
     args = ap.parse_args(argv)
+
+    if args.replay:
+        fixture_dir = (Path(args.fixtures) if args.fixtures
+                       else ROOT / "tests" / "adapter_contract" / "fixtures")
+        rep = replay_fixtures(fixture_dir)
+        print(json.dumps(rep, ensure_ascii=False, indent=2))
+        return 0 if rep["ok"] else 2
 
     if args.offline:
         info = offline_registry_report()
