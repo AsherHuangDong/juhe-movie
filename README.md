@@ -223,8 +223,9 @@ pwsh -File .\scripts\build.ps1 -Python .\.venv-build\Scripts\python.exe
 `/api/v1/videos` 的普通视频列表冒充 AI 短剧。另一个例子是 `missav-ws`：`.ws`
 的列表/详情/搜索会被 Cloudflare challenge 拦截，适配器 `juhe/sites/modules/missav.py`
 改用公开镜像 `missav.live` 作请求入口，普通 `requests` 抓卡片，详情页的 Dean
-Edwards packer 在本地解码出 `c.surrit.com` 的 HLS 地址；不登录、不绕付费墙，
-站点没有真实分页就固定单页，不显示假分页。
+Edwards packer 在本地解码出 `c.surrit.com` 的 HLS 地址；不登录、不绕付费墙。
+目录 `/dm247/cn` 有 2 个真实页，搜索按站点 `?page=N` 翻页；适配器不请求
+超过站点页数的页，也不把重复页伪装成新页。
 
 ---
 
@@ -313,7 +314,7 @@ ui ──► catalog ──► sources（适配器）──► net（HTTP / HLS 
 - 付费/会员集只提示，不绕过付费墙。
 - 无账号体系、无收藏同步、无弹幕。
 - 站点接口可能改版；野果的密钥/路径集中在 `juhe/sites/modules/yeguo.py`。
-- `missav-ws` 已启用 `missav` 爬虫适配器（`juhe/sites/modules/missav.py`），归入「其他」；`missav.ws` 的列表/详情/搜索仍受 Cloudflare 挑战（`cf-mitigated=challenge`），适配器改用公开镜像 `missav.live` 作为请求入口。列表与搜索当前各为单页，客户端按 24 部/页展示，不显示站点假分页；详情页从 packer 脚本本地解码出 `c.surrit.com` 的 HLS 地址（主列表 + 720p/1080p），不登录、不绕付费墙、不把广告跳转地址当播放源。镜像失效或解析失败会显示片源错误卡，不伪装成“0 部作品”。
+- `missav-ws` 已启用 `missav` 爬虫适配器（`juhe/sites/modules/missav.py`），归入「其他」；`missav.ws` 的列表/详情/搜索仍受 Cloudflare 挑战（`cf-mitigated=challenge`），适配器改用公开镜像 `missav.live` 作为请求入口。目录 `/dm247/cn` 有 2 个真实页（第 2 页有独立内容，第 3 页起重复第 1 页，适配器只认前两页）；搜索有站点自己的 `?page=N` 分页，页数取自页码输入框右侧的 `/ N`，列表/搜索都按站点真实页码请求，不伪造下一页。详情页从 packer 脚本本地解码出 `c.surrit.com` 的 HLS 地址（主列表 + 720p/1080p），不登录、不绕付费墙、不把广告跳转地址当播放源。镜像失效或解析失败会显示片源错误卡，不伪装成“0 部作品”。
 - 柚子 429 属于站点对出口 IP 的限流，客户端无法绕过。
 - 单文件版启动比目录版慢；需要最快启动就用 zip。
 - 片库体检与播放依赖本机 FFmpeg/ffprobe 和 QtMultimedia 后端。

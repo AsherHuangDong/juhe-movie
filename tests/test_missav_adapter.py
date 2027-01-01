@@ -1,6 +1,6 @@
 """MissAV 公开镜像爬虫适配器的离线回归。
 
-覆盖列表/搜索卡片解析、无真实分页、`.ws` 到 `.live` 镜像、详情单集、
+覆盖列表/搜索卡片解析、站点真实分页、`.ws` 到 `.live` 镜像、详情单集、
 packer 解码与 HLS 选择；不访问真实网络。
 """
 
@@ -17,7 +17,7 @@ if ROOT not in sys.path:
 
 from juhe.domain import Episode, Source  # noqa: E402
 from juhe.sites.modules.missav import (  # noqa: E402
-    MissavAdapter, _parse_cards, choose_hls, decode_packer, extract_hls,
+    MissavAdapter, _parse_cards, _total_pages, choose_hls, decode_packer, extract_hls,
 )
 
 LIST_HTML = """
@@ -65,6 +65,13 @@ DETAIL_HTML = """
 </body></html>
 """
 
+SEARCH_HTML = LIST_HTML + """
+<form action="" method="GET">
+  <input name="page" value="1">
+  <span id="price-currency"> / 4 </span>
+</form>
+"""
+
 
 class _Resp:
     def __init__(self, text: str = "", status_code: int = 200) -> None:
@@ -93,23 +100,41 @@ class MissavAdapterTest(unittest.TestCase):
         self.assertEqual(cards[1]["url"], "https://missav.live/cn/foo-two")
         self.assertEqual(cards[1]["duration"], "2:00")
 
-    def test_discover_uses_mirror_and_has_no_fake_paging(self) -> None:
+    def test_total_pages_reads_site_marker(self) -> None:
+        self.assertEqual(_total_pages(SEARCH_HTML), 4)
+        self.assertEqual(_total_pages('<span id="price-currency"> / 400 </span>'), 400)
+        self.assertEqual(_total_pages("<html></html>"), 1)
+
+    def test_discover_uses_real_site_pages(self) -> None:
+        page2_html = LIST_HTML.replace("foo-one", "bar-one").replace("作品一", "作品三")
+        def fake_get(url, **kwargs):
+            if "page=2" in url:
+                return _Resp(page2_html)
+            return _Resp(LIST_HTML)
         with mock.patch("juhe.sites.modules.missav.requests.get",
-                        return_value=_Resp(LIST_HTML)) as get:
+                        side_effect=fake_get) as get:
             page = self.a.discover("updated", 1)
-            self.assertEqual(get.call_count, 1)
             self.assertEqual(get.call_args.args[0],
                              "https://missav.live/dm247/cn")
             self.assertIn("missav.live", get.call_args.kwargs["headers"]["Referer"])
-            self.assertEqual(page.pages, 1)
+            self.assertEqual(page.pages, 2)
             self.assertEqual(page.total, 2)
             self.assertEqual(page.sections[0].items[0].sub, "单集 · 12:34")
             self.assertEqual(page.sections[0].items[0].extra["episode_count"], "1")
+
             page2 = self.a.discover("updated", 2)
-            self.assertEqual(get.call_count, 1)
-            self.assertEqual(page2.pages, 1)
-            self.assertEqual(page2.total, 0)
-            self.assertIn("没有可验证的下一页", page2.note)
+            self.assertEqual(get.call_args.args[0],
+                             "https://missav.live/dm247/cn?page=2")
+            self.assertEqual(page2.pages, 2)
+            self.assertEqual(page2.page, 2)
+            self.assertTrue(page2.sections[0].items[0].url.endswith("/cn/bar-one"))
+
+            calls = get.call_count
+            page3 = self.a.discover("updated", 3)
+            self.assertEqual(get.call_count, calls)
+            self.assertEqual(page3.pages, 2)
+            self.assertEqual(page3.total, 0)
+            self.assertIn("未请求第 3 页", page3.note)
 
     def test_discover_403_is_classified_http(self) -> None:
         with mock.patch("juhe.sites.modules.missav.requests.get",
@@ -118,18 +143,23 @@ class MissavAdapterTest(unittest.TestCase):
                 self.a.discover("updated", 1)
         self.assertEqual(getattr(ctx.exception, "errorClass", ""), "http")
 
-    def test_search_quotes_keyword_and_is_single_page(self) -> None:
+    def test_search_quotes_keyword_and_uses_site_page_count(self) -> None:
         with mock.patch("juhe.sites.modules.missav.requests.get",
-                        return_value=_Resp(LIST_HTML)) as get:
+                        return_value=_Resp(SEARCH_HTML)) as get:
             page = self.a.search("美", 1)
             self.assertEqual(get.call_args.args[0],
                              "https://missav.live/cn/search/%E7%BE%8E")
-            self.assertEqual(page.pages, 1)
+            self.assertEqual(page.pages, 4)
             self.assertEqual(page.total, 2)
-        with mock.patch("juhe.sites.modules.missav.requests.get") as get:
+            self.assertIn("第 1/4 页", page.note)
+        with mock.patch("juhe.sites.modules.missav.requests.get",
+                        return_value=_Resp(SEARCH_HTML)) as get:
             page2 = self.a.search("美", 2)
-            self.assertFalse(get.called)
-            self.assertEqual(page2.total, 0)
+            self.assertEqual(get.call_args.args[0],
+                             "https://missav.live/cn/search/%E7%BE%8E?page=2")
+            self.assertEqual(page2.page, 2)
+            self.assertEqual(page2.pages, 4)
+            self.assertIn("第 2/4 页", page2.note)
 
     def test_detail_maps_ws_to_mirror_and_is_single_episode(self) -> None:
         with mock.patch("juhe.sites.modules.missav.requests.get",
@@ -169,9 +199,10 @@ class MissavAdapterTest(unittest.TestCase):
             self.assertTrue(spec.url.endswith("/720p/video.m3u8"))
             self.assertEqual(spec.quality, "720")
 
-    def test_contract_declares_no_paging(self) -> None:
+    def test_contract_declares_real_paging(self) -> None:
         contract = self.a.contract()
-        self.assertFalse(contract["paging"])
+        self.assertTrue(contract["paging"])
+        self.assertEqual(contract["list_pages"], 2)
         self.assertTrue(contract["search"])
         self.assertEqual(contract["mirror"], "https://missav.live")
         self.assertIn("Cloudflare", contract["note"])

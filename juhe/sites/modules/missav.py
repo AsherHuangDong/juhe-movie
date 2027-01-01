@@ -7,21 +7,21 @@
 packer 脚本里；这里在本地解码出 `c.surrit.com` 的 HLS 地址，不登录、不绕
 付费墙、不把广告跳转地址当播放源。
 
-站点当前没有可验证的真实分页：列表 `?page=2` 与第 1 页首条相同，搜索页也
-没有分页控件，所以适配器不请求站点第二页，也不显示假分页；一页里的条目由
-客户端按 24 部/页展示。列表/搜索卡是单集作品，详情页只产出一个「正片」集；
-作品聚合、详情、播放、下载链路复用现有内核。
+站点目录 `/dm247/cn` 有两个真实页（第 2 页首条与第 1 页不同；第 3 页会重复
+第 1 页，因此只认前两页）；搜索页有站点自己的 `?page=N` 分页，页数写在页码
+输入框右侧的 `/ N` 中。适配器按站点真实页码请求，不把同一页伪装成下一页。
+列表/搜索卡是单集作品，详情页只产出一个「正片」集；作品聚合、详情、播放、
+下载链路复用现有内核。
 """
 
 from __future__ import annotations
 
 import html as html_lib
-import math
 import re
 import time
 from html.parser import HTMLParser
 from typing import Dict, List, Optional, Tuple
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 import requests
 
@@ -31,7 +31,11 @@ from ..base import Adapter, UA, register
 MIRROR_ORIGIN = "https://missav.live"
 DEFAULT_LIST_PATH = "/dm247/cn"
 SEARCH_PATH = "/cn/search/{q}"
+# /dm247/cn 的第 2 页有独立内容；第 3 页开始重复第 1 页，不能当真实分页。
+LIST_PAGES = 2
 ALLOWED_MEDIA_HOSTS = ("c.surrit.com", "surrit.com", "sabtpledge.com")
+_TOTAL_PAGES_RE = re.compile(
+    r'id=["\']price-currency["\'][^>]*>\s*/\s*(\d+)\s*<', re.I)
 _ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 _M3U8_RE = re.compile(r'https?://[^\s"\'<>\\]+?\.m3u8[^\s"\'<>\\]*', re.I)
 _QUALITY_RE = re.compile(r"/(?:[^/]+/)?(\d{3,4})p/", re.I)
@@ -71,6 +75,32 @@ def _to_mirror(url: str) -> str:
     if host == "missav.ws" or host.endswith(".missav.ws"):
         return f"{MIRROR_ORIGIN}{parts.path}" + (f"?{parts.query}" if parts.query else "")
     return str(url or "")
+
+
+def _with_page(url: str, page: int) -> str:
+    """保留原查询参数，替换或追加站点页码参数。"""
+    page = max(1, int(page or 1))
+    if page == 1:
+        return str(url or "")
+    try:
+        parts = urlsplit(str(url or ""))
+    except Exception:  # noqa: BLE001
+        return str(url or "")
+    kept = [x for x in parts.query.split("&") if x and not x.startswith("page=")]
+    kept.append(f"page={page}")
+    return urlunsplit((parts.scheme, parts.netloc, parts.path,
+                       "&".join(kept), parts.fragment))
+
+
+def _total_pages(page: str) -> int:
+    """读站点页码输入框右侧的 ``/ N``；没有分页控件时返回 1。"""
+    match = _TOTAL_PAGES_RE.search(page or "")
+    if not match:
+        return 1
+    try:
+        return max(1, int(match.group(1)))
+    except Exception:  # noqa: BLE001
+        return 1
 
 
 def _meta_content(page: str, key: str) -> str:
@@ -324,16 +354,16 @@ class MissavAdapter(Adapter):
             raise RuntimeError("missav 镜像返回 Cloudflare 挑战页，未拿到内容")
         return text
 
-    def _list_url(self) -> str:
+    def _list_url(self, page: int = 1) -> str:
         try:
             path = urlsplit(self.source.base or "").path
         except Exception:  # noqa: BLE001
             path = ""
         if not path.startswith("/dm"):
             path = DEFAULT_LIST_PATH
-        return self._origin() + path
+        return _with_page(self._origin() + path, page)
 
-    def _search_url(self, keyword: str) -> str:
+    def _search_url(self, keyword: str, page: int = 1) -> str:
         template = str(getattr(self.source, "search_url", "") or "").strip() or SEARCH_PATH
         if "{q}" in template:
             url = template.replace("{q}", quote(str(keyword or ""), safe=""))
@@ -341,7 +371,7 @@ class MissavAdapter(Adapter):
             url = template.rstrip("/") + "/" + quote(str(keyword or ""), safe="")
         if not urlsplit(url).scheme:
             url = self._origin() + (url if url.startswith("/") else "/" + url)
-        return _to_mirror(url)
+        return _with_page(_to_mirror(url), page)
 
     def _item(self, raw: dict) -> CatalogItem:
         duration = str(raw.get("duration") or "").strip()
@@ -356,36 +386,47 @@ class MissavAdapter(Adapter):
         )
 
     def discover(self, sort: str = "updated", page: int = 1) -> CatalogPage:
-        if int(page or 1) != 1:
-            return CatalogPage(sections=[], pages=1, page=int(page or 1),
-                               note="站点没有可验证的下一页")
-        url = self._list_url()
+        page_no = max(1, int(page or 1))
+        if page_no > LIST_PAGES:
+            return CatalogPage(
+                sections=[], pages=LIST_PAGES, page=page_no,
+                note=f"站点目录只有 {LIST_PAGES} 页，未请求第 {page_no} 页")
+        url = self._list_url(page_no)
         items = [self._item(x) for x in _parse_cards(self._get(url), url)]
         if not items:
-            raise RuntimeError("missav 列表页没有可识别条目（站点可能改版或返回广告页）")
-        # 站点本身只有一页；这里是客户端每页 24 条的展示页数，不是站点分页。
-        pages = max(1, math.ceil(len(items) / 24))
+            if page_no == 1:
+                raise RuntimeError("missav 列表页没有可识别条目（站点可能改版或返回广告页）")
+            return CatalogPage(
+                sections=[], pages=LIST_PAGES, page=page_no,
+                note=f"站点目录第 {page_no} 页没有可识别条目")
         return CatalogPage(
-            sections=[Section(self.source.name, items, "镜像 missav.live · 单页")],
-            pages=pages, page=1,
-            note=f"镜像 missav.live · {len(items)} 部（站点无真实分页，客户端按 24 部/页展示）",
+            sections=[Section(
+                self.source.name, items,
+                f"镜像 missav.live · 第 {page_no}/{LIST_PAGES} 页")],
+            pages=LIST_PAGES, page=page_no,
+            note=f"镜像 missav.live · 第 {page_no}/{LIST_PAGES} 页 · {len(items)} 部",
         )
 
     def search(self, keyword: str, page: int = 1) -> CatalogPage:
-        if int(page or 1) != 1:
-            return CatalogPage(sections=[], pages=1, page=int(page or 1),
-                               note="站点没有可验证的搜索分页")
+        page_no = max(1, int(page or 1))
         keyword = str(keyword or "").strip()
         if not keyword:
             return CatalogPage(sections=[Section("搜索", [], "请输入关键词")], pages=1, page=1,
                                note="请输入关键词")
-        url = self._search_url(keyword)
-        items = [self._item(x) for x in _parse_cards(self._get(url), url)]
+        url = self._search_url(keyword, page_no)
+        raw_page = self._get(url)
+        items = [self._item(x) for x in _parse_cards(raw_page, url)]
+        pages = _total_pages(raw_page)
+        if not items:
+            return CatalogPage(
+                sections=[], pages=pages, page=page_no,
+                note=f"镜像 missav.live · 第 {page_no}/{pages} 页没有可识别条目")
         return CatalogPage(
-            sections=[Section(f"搜索“{keyword}”", items,
-                              f"镜像 missav.live · 当前页 {len(items)} 条 · 站点无分页")],
-            pages=1, page=1,
-            note=f"镜像 missav.live · {len(items)} 条结果（站点无真实分页）",
+            sections=[Section(
+                f"搜索“{keyword}”", items,
+                f"镜像 missav.live · 第 {page_no}/{pages} 页 · 本页 {len(items)} 条")],
+            pages=pages, page=page_no,
+            note=f"镜像 missav.live · 第 {page_no}/{pages} 页 · {len(items)} 条结果",
         )
 
     def detail(self, url: str) -> TitleDetail:
@@ -463,9 +504,11 @@ class MissavAdapter(Adapter):
     def contract(self) -> Dict[str, object]:
         data = dict(super().contract())
         data.update({
-            "paging": False,
-            "mirror": "https://missav.live",
+            "paging": True,
+            "list_pages": LIST_PAGES,
+            "mirror": MIRROR_ORIGIN,
             "search_mode": "html",
+            "search_paging": "site query ?page=N, total from / N marker",
             "note": "missav.ws 直连受 Cloudflare 挑战；抓取入口为公开镜像 missav.live",
         })
         return data
