@@ -220,7 +220,11 @@ pwsh -File .\scripts\build.ps1 -Python .\.venv-build\Scripts\python.exe
 `/api/v1/short-dramas`，搜索固定 `contentType=drama`，详情接口直接返回每集
 `videoUrl`；封面前 100 字节做了 XOR 混淆，m3u8 还要经过站内解码网关。这类站必须走
 `juhe/sites/modules/madou.py` 专用适配器，不能靠通用 HTML 抓取，也不能拿
-`/api/v1/videos` 的普通视频列表冒充 AI 短剧。
+`/api/v1/videos` 的普通视频列表冒充 AI 短剧。另一个例子是 `missav-ws`：`.ws`
+的列表/详情/搜索会被 Cloudflare challenge 拦截，适配器 `juhe/sites/modules/missav.py`
+改用公开镜像 `missav.live` 作请求入口，普通 `requests` 抓卡片，详情页的 Dean
+Edwards packer 在本地解码出 `c.surrit.com` 的 HLS 地址；不登录、不绕付费墙，
+站点没有真实分页就固定单页，不显示假分页。
 
 ---
 
@@ -242,7 +246,7 @@ ui ──► catalog ──► sources（适配器）──► net（HTTP / HLS 
 - `juhe/library.py`：片库聚合与连续覆盖判定。
 - `juhe/ui/player.py`：自绘播放器与 `PlayerNotice`。
 - `juhe/ui/pages.py`：发现、详情、下载、片库、片源、设置。
-- `juhe/sites/modules/`：柚子、野果、荔枝、2048ai、通用站、直链适配器。
+- `juhe/sites/modules/`：柚子、野果、荔枝、2048ai、missav、通用站、直链适配器。
 - `scripts/build.ps1`：测试、目录版、单文件版、自检、哈希和 Release 资产。
 
 更细的分层与约束见 `ARCHITECTURE.md` 和 `juhe-movie` Skill。
@@ -309,7 +313,7 @@ ui ──► catalog ──► sources（适配器）──► net（HTTP / HLS 
 - 付费/会员集只提示，不绕过付费墙。
 - 无账号体系、无收藏同步、无弹幕。
 - 站点接口可能改版；野果的密钥/路径集中在 `juhe/sites/modules/yeguo.py`。
-- 本地 `missav-ws` 源当前被 Cloudflare 403 挑战拦截（`cf-mitigated=challenge`），已先禁用并归入「其他」；在可用镜像或已授权会话方案出现前不启用。generic 源的 403/解析失败会显示片源错误卡，不再伪装成“0 部作品”；未取得真实分页证据的源不显示“下一页”。
+- `missav-ws` 已启用 `missav` 爬虫适配器（`juhe/sites/modules/missav.py`），归入「其他」；`missav.ws` 的列表/详情/搜索仍受 Cloudflare 挑战（`cf-mitigated=challenge`），适配器改用公开镜像 `missav.live` 作为请求入口。列表与搜索当前各为单页，客户端按 24 部/页展示，不显示站点假分页；详情页从 packer 脚本本地解码出 `c.surrit.com` 的 HLS 地址（主列表 + 720p/1080p），不登录、不绕付费墙、不把广告跳转地址当播放源。镜像失效或解析失败会显示片源错误卡，不伪装成“0 部作品”。
 - 柚子 429 属于站点对出口 IP 的限流，客户端无法绕过。
 - 单文件版启动比目录版慢；需要最快启动就用 zip。
 - 片库体检与播放依赖本机 FFmpeg/ffprobe 和 QtMultimedia 后端。
