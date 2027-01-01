@@ -86,6 +86,23 @@ class DiscoverCategoryTest(unittest.TestCase):
         self.assertEqual(page.page, 1)
         self.assertEqual(page.pages, 2)
 
+    def test_pager_keeps_target_page_text_while_loading(self) -> None:
+        catalog = _FakeCatalog({
+            "other": [Source("o", "其他", "https://o.test", category="other")],
+        }, searchable={"other": True})
+        page = _page(catalog)
+        page.category = "other"
+        page.pages = 5
+        pending = []
+        with patch("juhe.ui.pages.run_async",
+                   side_effect=lambda work, ok, bad: pending.append((work, ok, bad))):
+            page.reload(2, force=True)
+        self.assertEqual("其他 · 第 2 / 5 页", page.page_label.text())
+        self.assertNotIn("加载", page.page_label.text())
+        self.assertFalse(page.btn_prev.isEnabled())
+        self.assertFalse(page.btn_next.isEnabled())
+        self.assertEqual(1, len(pending))
+
     def test_all_category_uses_all_sources_and_is_searchable(self) -> None:
         catalog = _FakeCatalog({
             "all": [Source("d", "短剧", "https://d.test", category="drama"),
