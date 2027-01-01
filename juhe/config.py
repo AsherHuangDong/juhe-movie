@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
 import threading
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 from .categories import normalize_category
 from .domain import Source
@@ -108,6 +109,27 @@ class Settings:
         _write_json(SETTINGS_FILE, self._data)
 
     # ---- 片源 ----
+    def sources_revision(self) -> Optional[Tuple[int, int, str]]:
+        """片源文件内容版本；文件缺失或不是非空 JSON 数组时返回 None。
+
+        只做只读探测，不创建文件；CatalogService 用它判断外部直接编辑
+        ``jy_sources.json`` 后是否需要在下次搜索前热加载。
+        """
+        try:
+            stat = os.stat(SOURCES_FILE)
+            raw = _read_json(SOURCES_FILE, None)
+        except OSError:
+            return None
+        if not isinstance(raw, list) or not raw:
+            return None
+        try:
+            digest = hashlib.sha1(
+                json.dumps(raw, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            ).hexdigest()
+        except (TypeError, ValueError):
+            return None
+        return (int(stat.st_mtime_ns), int(stat.st_size), digest)
+
     def load_sources(self) -> List[Source]:
         raw = _read_json(SOURCES_FILE, None)
         if not isinstance(raw, list) or not raw:

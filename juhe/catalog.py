@@ -185,6 +185,7 @@ class CatalogService:
         self._agg_lock = threading.RLock()
         self._sources: List[Source] = []
         self._adapters: Dict[str, object] = {}
+        self._sources_revision: Optional[Tuple[int, int, str]] = None
         self._resolve_locks: Dict[str, threading.Lock] = {}
         self._streams: "OrderedDict[Tuple[str, str, Tuple[str, ...], Optional[str]], _WorkStream]" = OrderedDict()
         self.refresh()
@@ -194,9 +195,26 @@ class CatalogService:
             self._sources = self._settings.load_sources()
             self._adapters = {s.id: adapter_for(s) for s in self._sources}
             self._streams.clear()
+            self._sources_revision = self._settings.sources_revision()
+
+    def refresh_if_changed(self) -> bool:
+        """外部直接改 ``jy_sources.json`` 后，在下次搜索前无重启热加载。
+
+        只在内容版本变化且文件仍可解析时刷新；编辑到一半的坏 JSON 不刷新，
+        避免把现有片源表临时替换成默认源。返回值仅用于测试/诊断。
+        """
+        revision = self._settings.sources_revision()
+        if revision is None:
+            return False
+        with self._lock:
+            if revision == self._sources_revision:
+                return False
+        self.refresh()
+        return True
 
     # ---- 片源 ----
     def sources(self, include_disabled: bool = False) -> List[Source]:
+        self.refresh_if_changed()
         with self._lock:
             return [s for s in self._sources if include_disabled or s.enabled]
 
@@ -224,6 +242,7 @@ class CatalogService:
         return False
 
     def adapters(self) -> Dict[str, object]:
+        self.refresh_if_changed()
         with self._lock:
             return dict(self._adapters)
 
@@ -272,6 +291,7 @@ class CatalogService:
                        exclude: Optional[List[str]] = None,
                        category: Optional[str] = None) -> CatalogPage:
         """发现页：按作品聚合，一页最多 24 部，不按片源拆成多份片单。"""
+        self.refresh_if_changed()
         stream = self._stream_for("discover", sort, exclude, category)
         with self._agg_lock:
             return stream.get_page(page)
@@ -280,6 +300,7 @@ class CatalogService:
                      exclude: Optional[List[str]] = None,
                      category: Optional[str] = None) -> CatalogPage:
         """搜索页：同样按作品聚合，多个源命中同一部剧只出一张卡。"""
+        self.refresh_if_changed()
         stream = self._stream_for("search", keyword, exclude, category)
         with self._agg_lock:
             return stream.get_page(page)
@@ -309,6 +330,7 @@ class CatalogService:
 
     # ---- 单点 ----
     def _adapter(self, source_id: str, include_disabled: bool = False):
+        self.refresh_if_changed()
         with self._lock:
             ad = self._adapters.get(source_id)
             if ad is None and include_disabled:
