@@ -11,20 +11,27 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from juhe.catalog import _WorkStream
+from juhe.content import product_code, product_code_aliases
 from juhe.domain import CatalogItem, CatalogPage, Section, Source
+from juhe.ui.player import PlayerPage
 
 
-def _item(title: str, url: str, sid: str, name: str, count: int = 1) -> CatalogItem:
+def _item(title: str, url: str, sid: str, name: str, count: int = 1,
+          role: str = "feature", code: str = "", duration: str = "") -> CatalogItem:
     return CatalogItem(title=title, url=url, source_id=sid, source_name=name,
-                       sub=f"全{count}集", extra={"episode_count": str(count)})
+                       sub=f"全{count}集", extra={"episode_count": str(count),
+                                                  "work_duration": duration},
+                       asset_role=role, product_code=code)
 
 
 class _Adapter:
-    def __init__(self, source: Source, items, pages: int = 1, fail: bool = False) -> None:
+    def __init__(self, source: Source, items, pages: int = 1, fail: bool = False,
+                 asset_role: str = "feature") -> None:
         self.source = source
         self.items = items
         self.pages = pages
         self.fail = fail
+        self.asset_role = asset_role
 
     def _page(self, page: int) -> CatalogPage:
         if self.fail:
@@ -111,6 +118,69 @@ class WorkAggregateTest(unittest.TestCase):
         self.assertEqual(feed.source_ok, 1)
         self.assertEqual(len(feed.errors), 1)
         self.assertIn("boom", feed.errors[0][1])
+
+    def test_preview_attaches_to_matching_feature_instead_of_second_card(self) -> None:
+        s1 = Source("missav", "正片源", "https://m.test")
+        s2 = Source("javtrailers-com", "预告源", "https://j.test")
+        a = _Adapter(s1, [_item("SNOS-377 正片", "https://m.test/m1", "missav", "正片源", 1)])
+        b = _Adapter(s2, [_item("SNOS-377 Trailer", "https://j.test/j1",
+                               "javtrailers-com", "预告源", 0, "preview", "SNOS-377", "2:40:00")],
+                     asset_role="preview")
+        feed = _WorkStream(_Service([(s1, a), (s2, b)]), "search", "SNOS-377").get_page(1)
+        items = feed.sections[0].items
+        self.assertEqual(1, len(items))
+        self.assertEqual("SNOS-377 正片", items[0].title)
+        self.assertEqual(1, len(items[0].previews))
+        self.assertEqual("https://j.test/j1", items[0].previews[0].url)
+        self.assertFalse(items[0].preview_only)
+
+    def test_preview_only_card_when_no_feature(self) -> None:
+        s2 = Source("javtrailers-com", "预告源", "https://j.test")
+        b = _Adapter(s2, [_item("SIVR-490 Trailer", "j1", "javtrailers-com", "预告源",
+                               0, "preview", "SIVR-490", "1:26:00")],
+                     asset_role="preview")
+        feed = _WorkStream(_Service([(s2, b)]), "search", "SIVR-490").get_page(1)
+        items = feed.sections[0].items
+        self.assertEqual(1, len(items))
+        self.assertTrue(items[0].preview_only)
+        self.assertEqual("仅预告 · 正片 1:26:00", items[0].sub)
+        self.assertEqual(1, len(items[0].previews))
+
+    def test_series_preview_is_not_used_as_another_search_result(self) -> None:
+        s1 = Source("missav", "正片源", "https://m.test")
+        s2 = Source("javtrailers-com", "预告源", "https://j.test")
+        a = _Adapter(s1, [_item("SNOS-377 正片", "m1", "missav", "正片源", 1)])
+        b = _Adapter(s2, [
+            _item("SNOS-377 Trailer", "j1", "javtrailers-com", "预告源", 0,
+                  "preview", "SNOS-377", "2:40:00"),
+            _item("SNOS-443 Other", "j2", "javtrailers-com", "预告源", 0,
+                  "preview", "SNOS-443", "2:00:00"),
+        ], asset_role="preview")
+        feed = _WorkStream(_Service([(s1, a), (s2, b)]), "search", "SNOS-377").get_page(1)
+        self.assertEqual(1, len(feed.sections[0].items))
+        self.assertEqual("SNOS-377 正片", feed.sections[0].items[0].title)
+
+    def test_product_code_aliases_cover_leading_digit(self) -> None:
+        self.assertEqual("DLDSS-670", product_code("DLDSS-670 Company Trip"))
+        self.assertEqual("DLDSS-670", product_code('"1DLDSS-670" Company Trip'))
+        self.assertIn("DLDSS-670", product_code_aliases("1DLDSS-670 Company Trip"))
+        self.assertEqual([], product_code_aliases("没有番号的普通剧名"))
+
+    def test_episode_cache_key_separates_preview_and_feature(self) -> None:
+        from juhe.domain import Episode, Season, TitleDetail
+
+        class Stub:
+            detail = TitleDetail(title="SNOS-377", url="https://m/snos-377",
+                                 seasons=[Season("正片", [Episode(1, "第1集", "https://m/1")])])
+            source_id = "missav"
+            line = 0
+            _preview_mode = False
+
+        feature = PlayerPage._episode_cache_key(Stub(), 0)
+        Stub._preview_mode = True
+        preview = PlayerPage._episode_cache_key(Stub(), 0)
+        self.assertNotEqual(feature, preview)
+        self.assertTrue(preview.endswith("|preview"))
 
 
 if __name__ == "__main__":

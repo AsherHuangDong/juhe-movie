@@ -137,6 +137,7 @@ class MainWindow(QMainWindow):
         self.discover.resumeItem.connect(self._resume_from_history)
         self.detail.backRequested.connect(lambda: self._go(self.discover, "discover"))
         self.detail.playSeries.connect(self._play_series)
+        self.detail.playPreview.connect(self._play_preview)
         self.detail.downloadEpisodes.connect(self._add_episodes)
         self.detail.toast.connect(self._toast)
         self.player.backRequested.connect(self._back_from_player)
@@ -198,7 +199,8 @@ class MainWindow(QMainWindow):
         if not url:
             return
         self._last_detail = (source_id, url)
-        self.detail.open(source_id, url, variants=list(getattr(item, "variants", []) or []))
+        self.detail.open(source_id, url, variants=list(getattr(item, "variants", []) or []),
+                         previews=list(getattr(item, "previews", []) or []))
         self._go(self.detail, "detail")
         self.sidebar.group.setExclusive(False)
         for b in self.sidebar.buttons.values():
@@ -236,6 +238,11 @@ class MainWindow(QMainWindow):
                      variants: object = None) -> None:
         self.player.play_series(detail, source_id, index,  # type: ignore[arg-type]
                                 variants=list(variants or []))
+        self._player_origin = "detail"
+        self._go(self.player, "player")
+
+    def _play_preview(self, detail: object, source_id: str, asset: object) -> None:
+        self.player.play_preview(detail, source_id, asset)  # type: ignore[arg-type]
         self._player_origin = "detail"
         self._go(self.player, "player")
 

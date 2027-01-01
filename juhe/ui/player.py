@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (QAbstractButton, QApplication, QComboBox, QFrame,
                                QSizePolicy, QSlider, QToolButton, QVBoxLayout, QWidget)
 
 from ..config import PLAYBACK_FILE
-from ..domain import CatalogItem, Episode, PlaySpec, TitleDetail
+from ..domain import CatalogItem, Episode, PlaySpec, PreviewAsset, Season, TitleDetail
 from ..history import HistoryStore, format_clock, normalize_title
 from ..net import StreamServer
 from ..playback import ResolveCache
@@ -999,6 +999,10 @@ class PlayerPage(QWidget):
         self._source_gen = 0
         self._auto_switch_done = False
         self._auto_tried: set = set()
+        self._preview_mode = False
+        self._preview_parent: Optional[TitleDetail] = None
+        self._preview_parent_source = ""
+        self._preview_parent_variants: List[CatalogItem] = []
 
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
@@ -1062,11 +1066,22 @@ class PlayerPage(QWidget):
         self.btn_copy_link.setCursor(Qt.PointingHandCursor)
         self.btn_copy_link.setToolTip("复制当前集链接")
         self.btn_copy_link.clicked.connect(self._copy_link)
+        self.btn_play_feature = QPushButton("播放正片", self.top)
+        self.btn_play_feature.setCursor(Qt.PointingHandCursor)
+        self.btn_play_feature.setFixedHeight(26)
+        self.btn_play_feature.setToolTip("退出预告，回到同一部作品的正片")
+        self.btn_play_feature.setStyleSheet(
+            "QPushButton{background:rgba(255,255,255,0.10);border:1px solid rgba(255,255,255,0.28);"
+            "color:#f0f4ff;border-radius:6px;padding:0 10px;font-size:12px;font-weight:600;}"
+            "QPushButton:hover{background:rgba(77,124,255,0.35);border-color:#6b92ff;}")
+        self.btn_play_feature.clicked.connect(self._play_feature_from_preview)
+        self.btn_play_feature.hide()
         tlay.addWidget(self.btn_back)
         tlay.addWidget(self.badge)
         tlay.addWidget(self.source_box)
         tlay.addWidget(self.title)
         tlay.addWidget(self.subtitle)
+        tlay.addWidget(self.btn_play_feature)
         tlay.addStretch(1)
         tlay.addWidget(self.status)
         tlay.addWidget(self.btn_copy_link)
@@ -1172,10 +1187,39 @@ class PlayerPage(QWidget):
         self._pending_seek = 0
 
     # ------------------------------------------------------------- 播放入口
+    def play_preview(self, parent: TitleDetail, source_id: str, asset: PreviewAsset) -> None:
+        """预告/视频简介是附属资产：独立进度、独立缓存，不写继续观看。"""
+        if not asset or not asset.url:
+            self.toast.emit("预告地址为空，无法播放")
+            return
+        self._preview_parent = parent
+        self._preview_parent_source = str(source_id or asset.source_id or parent.source_id or "")
+        self._preview_parent_variants = list(self.variants)
+        ep = Episode(index=1, name="预告", url=asset.url, role="preview")
+        detail = TitleDetail(
+            title=str(parent.title or asset.title or "预告"),
+            cover=asset.cover or parent.cover, desc=asset.desc or parent.desc,
+            tags=list(parent.tags or []), meta=asset.note or "预告/视频简介",
+            source_id=asset.source_id or source_id, source_name=asset.source_name or "预告源",
+            kind=asset.kind or parent.kind, url=asset.url, page_url=asset.url,
+            seasons=[Season("预告", [ep])], note=asset.note,
+            asset_role="preview", product_code=asset.product_code or parent.product_code,
+            previews=[asset], preview_only=True,
+        )
+        self.play_series(detail, detail.source_id, 0, variants=[], asset_role="preview")
+
+    def _play_feature_from_preview(self) -> None:
+        parent = self._preview_parent
+        if not parent:
+            return
+        variants = list(getattr(self, "_preview_parent_variants", []) or [])
+        source_id = str(getattr(self, "_preview_parent_source", "") or parent.source_id)
+        self.play_series(parent, source_id, 0, variants=variants, manual=True)
+
     def play_series(self, detail: TitleDetail, source_id: str, start: int = 0,
                     line: int = 0, resume_ms: Optional[int] = None,
                     variants: Optional[List[CatalogItem]] = None,
-                    manual: bool = True) -> None:
+                    manual: bool = True, asset_role: str = "feature") -> None:
         # 换作品前先把上一部/上一集的进度落盘；随后清掉旧 spec，防止 _load
         # 把“新详情 + 旧媒体”写成一条错误记录。
         self._save_progress(force=True)
@@ -1187,6 +1231,11 @@ class PlayerPage(QWidget):
         self._resume_exact = resume_ms is not None
         self.detail = detail
         self.source_id = source_id
+        self._preview_mode = asset_role == "preview" or detail.asset_role == "preview"
+        if not self._preview_mode:
+            self._preview_parent = None
+            self._preview_parent_source = ""
+            self._preview_parent_variants = []
         self.line = line
         self._auto_switch_done = False
         if manual:
@@ -1202,9 +1251,29 @@ class PlayerPage(QWidget):
         link = detail.url or detail.page_url
         self.setProperty("copyLink", link)
         self.title.setProperty("copyLink", link)
-        self.title.setText(detail.title)
-        self.subtitle.setText("")
-        self.badge.setText(detail.source_name)
+        if self._preview_mode:
+            parent_title = str(getattr(self._preview_parent, "title", "") or detail.title)
+            self.title.setText(f"{parent_title} · 预告")
+            origin = detail.source_name or detail.source_id or "预告源"
+            self.subtitle.setText(f"预告 · 来自 {origin}")
+            self.badge.setText("预告")
+            self.badge.setStyleSheet(
+                "color:#1a1206; background:rgba(232,168,72,0.92); border:1px solid rgba(255,255,255,0.35);"
+                "border-radius:6px; padding:2px 7px; font-size:11px; font-weight:700;")
+            self.btn_play_feature.setVisible(bool(self._preview_parent))
+            self.source_box.hide()
+            self.rail.hide()
+            self.controls.btn_list.hide()
+        else:
+            self.title.setText(detail.title)
+            self.subtitle.setText("")
+            self.badge.setText(detail.source_name)
+            self.badge.setStyleSheet(
+                "color:#bcd0ff; background:rgba(77,124,255,0.18); border:1px solid rgba(77,124,255,0.45);"
+                "border-radius:6px; padding:2px 7px; font-size:11px;")
+            self.btn_play_feature.hide()
+            self.controls.btn_list.show()
+            self.rail.setVisible(self._rail_open and not self._full)
         self._sync_source_box()
         self.rail.refresh(detail, max(0, start))
         self._load(start)
@@ -1255,6 +1324,10 @@ class PlayerPage(QWidget):
 
     def _load_source_options(self) -> None:
         """常驻源选择：详情页带来的源先显示，再异步补齐同剧其它源。"""
+        if self._preview_mode:
+            self.variants = []
+            self._sync_source_box()
+            return
         if not self.detail:
             self.variants = []
             self._sync_source_box()
@@ -1405,8 +1478,8 @@ class PlayerPage(QWidget):
         self._apply_spec(spec)
 
     def _save_progress(self, force: bool = False, position: Optional[int] = None) -> None:
-        """定时落盘播放进度；没有真实时长/位置时不写假数据。"""
-        if not self.detail or not self.spec:
+        """定时落盘播放进度；预告只保留缓存，不写正片进度/继续观看。"""
+        if self._preview_mode or not self.detail or not self.spec:
             return
         try:
             pos = int(self.player.position() if position is None else position)
@@ -1464,7 +1537,7 @@ class PlayerPage(QWidget):
     def _on_first_frame(self) -> None:
         if self._loading:
             self._finish_loading()
-        if self.detail and self.source_id:
+        if self.detail and self.source_id and not self._preview_mode:
             _save_playback_pref(self.detail.title, self.source_id)
         self._apply_pending_seek()
 
@@ -1504,6 +1577,7 @@ class PlayerPage(QWidget):
             str(int(index)),
             str(self.line if line is None else int(line)),
             str(ep.url or ep.episode_id or ""),
+            "preview" if (self._preview_mode or getattr(ep, "role", "") == "preview") else "feature",
         ))
 
     def _load(self, index: int) -> None:
@@ -1523,13 +1597,16 @@ class PlayerPage(QWidget):
         # 换源/外部指定进度属于“精确续播”：即使是片头几秒或接近片尾，
         # 也要落到同一个时间点，不能按普通历史续播的阈值跳过。
         self._resume_exact = resume is not None
-        if resume is None:
+        if resume is None and not self._preview_mode:
             resume = self.history.resume_position(self.detail, self.source_id, self.index)
         self._pending_seek = max(0, int(resume or 0))
         self.setProperty("copyLink", ep.url)
         self.title.setProperty("copyLink", ep.url)
         self.rail.set_current(self.index)
-        self.subtitle.setText(episode_caption(self.detail.title, ep))
+        if self._preview_mode:
+            self.subtitle.setText(f"预告 · 来自 {self.detail.source_name or self.detail.source_id}")
+        else:
+            self.subtitle.setText(episode_caption(self.detail.title, ep))
         self._prepare_new_media()
         self._resolve_gen += 1
         gen = self._resolve_gen
@@ -1868,10 +1945,14 @@ class PlayerPage(QWidget):
             return
         name = self.title.text()
         if self.detail:
-            ep = self.detail.all_episodes[self.index]
-            # 统一下载命名：剧名-集数，例如 修仙-1。
-            number = int(ep.index or 0) or (self.index + 1)
-            name = f"{self.detail.title}-{number}"
+            if self._preview_mode:
+                parent_title = getattr(self._preview_parent, "title", "") or self.detail.title
+                name = f"{parent_title}-预告"
+            else:
+                ep = self.detail.all_episodes[self.index]
+                # 统一下载命名：剧名-集数，例如 修仙-1。
+                number = int(ep.index or 0) or (self.index + 1)
+                name = f"{self.detail.title}-{number}"
         self.downloadRequested.emit(self.spec, name)
         self.toast.emit("已加入下载队列")
 
@@ -2160,10 +2241,10 @@ class PlayerPage(QWidget):
         self.controls.btn_fs.kind = "fullscreen_exit" if on else "fullscreen"
         self.controls.btn_fs.update()
         self.top.setVisible(not on)
-        self.controls.btn_list.setVisible(not on)
+        self.controls.btn_list.setVisible(not on and not self._preview_mode)
         if on:
             self.rail.hide()
-        elif self._rail_open:
+        elif self._rail_open and not self._preview_mode:
             self.rail.show()
         self._layout_overlays()
         self._show_controls()
@@ -2172,6 +2253,9 @@ class PlayerPage(QWidget):
         QTimer.singleShot(0, self._layout_overlays)
 
     def toggle_rail(self, on: Optional[bool] = None) -> None:
+        if self._preview_mode:
+            self.rail.hide()
+            return
         if self._full:  # 真全屏：画面独占整屏，不允许选集栏重新出现
             self.rail.hide()
             return

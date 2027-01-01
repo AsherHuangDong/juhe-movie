@@ -183,6 +183,19 @@ class PosterCard(QAbstractButton):
             badge.setAttribute(Qt.WA_TransparentForMouseEvents, True)
             badge.raise_()
 
+        previews = list(getattr(item, "previews", []) or [])
+        if previews or getattr(item, "preview_only", False):
+            text = "仅预告" if getattr(item, "preview_only", False) else "预告"
+            badge = QLabel(text, self.cover)
+            badge.setStyleSheet(
+                "background:rgba(232,168,72,0.92); color:#1a1206; border:1px solid rgba(255,255,255,0.35);"
+                "border-radius:6px; padding:1px 6px; font-size:10px; font-weight:700;")
+            badge.setToolTip("本作品另有预告/视频简介，详情页可单独播放")
+            badge.adjustSize()
+            badge.move(6, 6)
+            badge.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            badge.raise_()
+
         title = QLabel(item.title or "未命名")
         self.title_label = title
         title.setWordWrap(True)

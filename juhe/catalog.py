@@ -6,13 +6,15 @@ import concurrent.futures
 import math
 import re
 import threading
+import time
 from collections import OrderedDict
 from typing import Dict, List, Optional, Tuple
 
 from .categories import ALL, normalize_category
 from .config import Settings
-from .content import ContentStore, normalize_title
-from .domain import CatalogItem, CatalogPage, Episode, PlaySpec, Section, Source, TitleDetail
+from .content import ContentStore, normalize_title, product_code, product_code_aliases
+from .domain import (CatalogItem, CatalogPage, Episode, PlaySpec, PreviewAsset, Section, Source,
+                     TitleDetail)
 from .sites import adapter_for
 
 
@@ -25,11 +27,45 @@ def _episode_count(item: CatalogItem) -> int:
     return int(m.group(1)) if m else 0
 
 
+def _item_code(item: CatalogItem) -> str:
+    return str(getattr(item, "product_code", "") or "") or product_code(item.title)
+
+
+def _preview_from_item(item: CatalogItem) -> PreviewAsset:
+    return PreviewAsset(
+        title=str(item.title or ""), url=str(item.url or ""),
+        source_id=str(item.source_id or ""), source_name=str(item.source_name or ""),
+        kind=str(item.kind or ""), cover=str(item.cover or ""),
+        duration_ms=0, desc="", product_code=_item_code(item),
+    )
+
+
+def _attach_preview(card: CatalogItem, item: CatalogItem) -> None:
+    asset = _preview_from_item(item)
+    if not asset.url or not asset.source_id:
+        return
+    if not any(a.url == asset.url and a.source_id == asset.source_id
+               for a in (card.previews or [])):
+        card.previews = list(card.previews or []) + [asset]
+    card.preview_only = False
+
+
+def _same_code(a: str, b: str) -> bool:
+    left = set(product_code_aliases(a)) or ({a} if a else set())
+    right = set(product_code_aliases(b)) or ({b} if b else set())
+    return bool(left & right)
+
+
 def _merge_variants(card: CatalogItem, incoming: CatalogItem) -> None:
     """把同作品的另一个片源入口并进已有卡片，保留最完整的源作为默认。"""
     seen = {(v.source_id, v.url) for v in card.variants}
     if (incoming.source_id, incoming.url) not in seen:
         card.variants.append(incoming)
+    # 预告是作品附属资产，不能混进“播放源”变体。
+    for preview in list(incoming.previews or []):
+        if not any(a.url == preview.url and a.source_id == preview.source_id
+                   for a in (card.previews or [])):
+            card.previews = list(card.previews or []) + [preview]
     variants = list(card.variants) or [card]
     # 集数多的更完整；同集数按片源配置顺序稳定排序。
     variants.sort(key=lambda v: (-_episode_count(v), str(v.source_id)))
@@ -79,6 +115,8 @@ class _WorkStream:
         self.errors: List[Tuple[Source, str]] = []
         self.cards: Dict[str, CatalogItem] = {}
         self.seen: set[str] = set()
+        # 预告先于正片到达时先挂起，等正片卡出现再吸附；不能自己先占一张卡。
+        self.pending_previews: Dict[str, CatalogItem] = {}
         # 同一片源里标题相同但 URL 不同的条目是不同版本（如正片/無修正），
         # 不能像跨源同剧那样合并成一张卡。
         self._version_keys: Dict[str, Dict[Tuple[str, str], str]] = {}
@@ -130,11 +168,24 @@ class _WorkStream:
     def _key(self, item: CatalogItem) -> str:
         if not str(item.title or "").strip():
             return f"cat:{self.category or '*'}:url:{item.source_id}:{item.url}"
+        code = _item_code(item)
+        item.product_code = code
+        prefix = f"cat:{self.category or '*'}:"
+        if item.asset_role == "preview":
+            # 预告不是第二部作品：它的键就是番号，正片按同一个键建卡后吸附。
+            if code:
+                return f"{prefix}code:{code}"
+            return f"{prefix}t{normalize_title(item.title)}"
         work_id = self.service.match_title(item.title)
+        if not work_id and code:
+            for alias in product_code_aliases(item.title):
+                work_id = self.service.match_title(alias)
+                if work_id:
+                    break
         item.work_id = work_id
         norm = normalize_title(item.title)
-        prefix = f"cat:{self.category or '*'}:"
-        base = f"{prefix}w{work_id}" if work_id else f"{prefix}t{norm}"
+        base = (f"{prefix}code:{code}" if code else
+                (f"{prefix}w{work_id}" if work_id else f"{prefix}t{norm}"))
         # 跨源同剧合并成一张卡；同一片源里标题相同但 URL 不同的条目
         # 是不同版本（例如正片与無修正），必须保留成两张卡。
         ident = (str(item.source_id or ""), str(item.url or ""))
@@ -146,6 +197,19 @@ class _WorkStream:
         mapping[ident] = key
         return key
 
+    def _preview_only_card(self, item: CatalogItem) -> CatalogItem:
+        code = _item_code(item)
+        work_duration = str(item.extra.get("work_duration") or "")
+        sub = "仅预告" + (f" · 正片 {work_duration}" if work_duration else "")
+        card = CatalogItem(
+            title=item.title, url=item.url, cover=item.cover, sub=sub,
+            source_id=item.source_id, source_name=item.source_name, kind=item.kind,
+            extra=dict(item.extra or {}), asset_role="preview", product_code=code,
+            preview_only=True, previews=[_preview_from_item(item)],
+            variants=[item],
+        )
+        return card
+
     def _estimated_pages(self) -> int:
         """按各源真实页数和首页条数估算聚合页数。
 
@@ -155,6 +219,11 @@ class _WorkStream:
         """
         total = 0
         for src in self.sources:
+            try:
+                if str(getattr(self.service._adapter(src.id), "asset_role", "")) == "preview":
+                    continue
+            except Exception:  # noqa: BLE001
+                pass
             site_pages = max(1, int(self.pages.get(src.id, 1) or 1))
             page_size = max(0, int(self.first_page_size.get(src.id, 0) or 0))
             total += site_pages * page_size
@@ -170,16 +239,50 @@ class _WorkStream:
                 self._finished = True
                 break
             key = self._key(raw)
+            if raw.asset_role == "preview":
+                raw_code = _item_code(raw)
+                query_code = product_code(self.query) if self.mode == "search" else ""
+                # 搜索页只认与查询番号完全相同的预告；站点搜索会带回同系列其它番号，
+                # 那些不能变成一排“仅预告”卡把真正的正片挤下去。
+                if self.mode == "search" and (
+                        not query_code or not _same_code(raw_code, query_code)):
+                    continue
+                old = self.cards.get(key)
+                if old is not None and old.asset_role != "preview":
+                    _attach_preview(old, raw)
+                else:
+                    self.pending_previews[key] = raw
+                continue
             if key in self.seen:
                 old = self.cards.get(key)
                 if old is not None:
                     _merge_variants(old, raw)
+                    pending = self.pending_previews.pop(key, None)
+                    if pending is not None:
+                        _attach_preview(old, pending)
                 continue
             self.seen.add(key)
             raw.variants = [raw]
             raw.extra.setdefault("_base_sub", str(raw.sub or ""))
+            pending = self.pending_previews.pop(key, None)
+            if pending is not None:
+                _attach_preview(raw, pending)
             self.cards[key] = raw
             cards.append(raw)
+
+        # 只有整页没有任何正片时，才把预告作为“仅预告”卡露出来；
+        # 有正片时预告只做角标/二级入口，不能把发现页挤成预告列表。
+        if self._finished and self.pending_previews and not cards:
+            for key, raw in list(self.pending_previews.items()):
+                if len(cards) >= self.PAGE_SIZE:
+                    break
+                if key in self.seen:
+                    continue
+                self.seen.add(key)
+                card = self._preview_only_card(raw)
+                self.cards[key] = card
+                cards.append(card)
+                self.pending_previews.pop(key, None)
 
         if self._finished:
             pages = max(1, page_no if cards else page_no - 1)
@@ -308,6 +411,46 @@ class CatalogService:
             return int(self.content.match_title(title) or 0)
         except Exception:  # noqa: BLE001
             return 0
+
+    def previews_for(self, title: str, limit: int = 3) -> List[PreviewAsset]:
+        """按番号补齐正片的预告；结果短缓存，详情页反复打开不重复抓。"""
+        code = product_code(title)
+        if not code:
+            return []
+        now = time.time()
+        cached = getattr(self, "_preview_cache", None)
+        if cached is None:
+            cached = {}
+            self._preview_cache = cached
+        hit = cached.get(code)
+        if hit and now - hit[0] < 120:
+            return list(hit[1])
+        assets: List[PreviewAsset] = []
+        try:
+            groups = self.search_all(code, 1)
+        except Exception:  # noqa: BLE001
+            groups = []
+        for src, page, _err in groups:
+            if len(assets) >= limit:
+                break
+            for sec in getattr(page, "sections", []) or []:
+                for item in list(getattr(sec, "items", []) or []):
+                    if item.asset_role != "preview" or len(assets) >= limit:
+                        continue
+                    if not _same_code(code, _item_code(item)):
+                        continue
+                    try:
+                        detail = self.detail(src.id, item.url)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if detail.product_code and not _same_code(code, detail.product_code):
+                        continue
+                    for asset in list(getattr(detail, "previews", []) or []):
+                        if asset.url and not any(a.url == asset.url and a.source_id == asset.source_id
+                                                 for a in assets):
+                            assets.append(asset)
+        cached[code] = (now, list(assets))
+        return assets
 
     def _stream_for(self, mode: str, query: str, exclude: Optional[List[str]],
                     category: Optional[str] = None) -> _WorkStream:

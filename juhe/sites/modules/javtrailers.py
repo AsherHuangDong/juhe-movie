@@ -1,0 +1,348 @@
+"""JavTrailers 预告源适配器。
+
+这个站点的详情页是上一站正片的免费预告：页面给出正片时长（如 2:40:00），
+真正的播放列表是 `freepv/.../playlist.m3u8` 主列表，主列表下面才是几百 KB
+的分片。本站不生产“第二部作品”，只生产挂在正片上的 `preview` 资产：
+
+- 列表/搜索卡带 `asset_role="preview"` 和番号，供目录层挂到同番号正片上；
+- 详情返回 `TitleDetail(asset_role="preview", previews=[PreviewAsset])`，
+  不塞假剧集，不占集号；
+- resolve 必须落到真实清晰度子列表，否则 HLS 缓存进度会挂在主列表上恒为 0。
+
+页面结构是 Nuxt SSR 的静态 HTML，普通 requests 即可；不登录、不绕过任何
+付费墙，只用站点公开的 free preview。
+"""
+
+from __future__ import annotations
+
+import html as html_lib
+import re
+import time
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import quote, urljoin, urlsplit
+
+import requests
+
+from ...domain import CatalogItem, CatalogPage, Episode, PlaySpec, PreviewAsset, Section, TitleDetail
+from ...net import parse_playlist
+from ..base import Adapter, UA, register
+
+ORIGIN = "https://javtrailers.com"
+VIDEO_PATH = "/videos"
+SEARCH_PATH = "/search/{q}"
+ALLOWED_MEDIA_HOSTS = ("javtrailers.com", "media.javtrailers.com", "dmm.co.jp")
+_DURATION_RE = re.compile(r"^(?:(\d{1,3}):)?(\d{1,2}):(\d{2})\s+")
+_DATE_RE = re.compile(r"\s+\d{1,2}\s+[A-Z][a-z]{2}\s+\d{4}\s*$")
+_CODE_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z0-9]{2,12})[-_ ](\d{2,6})(?![0-9])")
+_M3U8_RE = re.compile(r'https?://[^\s"\'<>\\]+?\.m3u8[^\s"\'<>\\]*', re.I)
+_PT_RE = re.compile(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?")
+
+
+def _clean(value: str) -> str:
+    text = re.sub(r"<[^>]+>", " ", str(value or ""))
+    return html_lib.unescape(re.sub(r"\s+", " ", text)).strip()
+
+
+def _code(title: str) -> str:
+    text = html_lib.unescape(str(title or ""))
+    for match in _CODE_RE.finditer(text):
+        prefix = match.group(1).upper()
+        if prefix.isdigit() or not any(ch.isalpha() for ch in prefix):
+            continue
+        stripped = prefix.lstrip("0123456789")
+        return f"{stripped or prefix}-{match.group(2)}"
+    return ""
+
+
+def _parse_duration_ms(value: str) -> int:
+    match = _PT_RE.fullmatch(str(value or "").strip())
+    if not match:
+        return 0
+    hours, minutes, seconds = (int(x or 0) for x in match.groups())
+    return ((hours * 60 + minutes) * 60 + seconds) * 1000
+
+
+def _clock(ms: int) -> str:
+    sec = max(0, int(ms) // 1000)
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def _meta(page: str, key: str) -> str:
+    for tag in re.findall(r"<meta\b[^>]*>", page or "", re.I):
+        if not re.search(rf'(?:property|name)\s*=\s*["\']{re.escape(key)}["\']', tag, re.I):
+            continue
+        match = re.search(r'content\s*=\s*["\']([^"\']*)', tag, re.I)
+        if match:
+            return html_lib.unescape(match.group(1)).strip()
+    return ""
+
+
+def _page_title(page: str) -> str:
+    raw = ""
+    match = re.search(r"<title\b[^>]*>(.*?)</title>", page or "", re.S | re.I)
+    if match:
+        raw = _clean(match.group(1))
+    raw = re.sub(r"\s*-\s*JavTrailers\.com\s*$", "", raw, flags=re.I)
+    # 标题里后半段是站点的 SEO 尾巴，保留番号和作品名即可。
+    raw = re.split(r"\s+Jav Streaming\b", raw, maxsplit=1, flags=re.I)[0].strip()
+    return raw or _clean(_meta(page, "og:description"))
+
+
+def _work_duration(page: str) -> int:
+    match = re.search(r'"duration"\s*:\s*"(PT[^"]+)"', page or "")
+    return _parse_duration_ms(match.group(1)) if match else 0
+
+
+def _hls_urls(page: str) -> List[str]:
+    out: List[str] = []
+    for match in _M3U8_RE.finditer(page or ""):
+        url = html_lib.unescape(match.group(0)).replace("\\/", "/")
+        try:
+            host = (urlsplit(url).hostname or "").lower()
+        except Exception:  # noqa: BLE001
+            continue
+        if not any(host == suffix or host.endswith("." + suffix) for suffix in ALLOWED_MEDIA_HOSTS):
+            continue
+        # cc3001.dmm.co.jp 与 media.javtrailers.com 是同一份 free preview；
+        # 优先走站点自己的 media 域名，避免跨域 referer 差异。
+        if url not in out:
+            out.append(url)
+    out.sort(key=lambda u: 0 if "media.javtrailers.com" in u else 1)
+    return out
+
+
+def _parse_cards(page: str, page_url: str, limit: int = 24) -> List[dict]:
+    """从 SSR HTML 里抽卡片：锚点文本 = 时长 + 番号标题 + 发布日期。"""
+    cards: List[dict] = []
+    seen = set()
+    for match in re.finditer(r'<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', page or "", re.S):
+        href = urljoin(page_url, html_lib.unescape(match.group(1)))
+        parts = urlsplit(href)
+        if not re.fullmatch(r"/video/[A-Za-z0-9_-]+", parts.path or ""):
+            continue
+        text = _clean(match.group(2))
+        if not text:
+            continue
+        duration_match = _DURATION_RE.match(text)
+        duration_text = ""
+        if duration_match:
+            duration_text = duration_match.group(0).strip()
+            text = text[duration_match.end():].strip()
+        text = _DATE_RE.sub("", text).strip()
+        code = _code(text)
+        if not code:
+            continue
+        key = href.rstrip("/")
+        if key in seen:
+            continue
+        seen.add(key)
+        cover = ""
+        # 封面必须在本卡片自己的锚点里找；向外扩会抓到上一张卡的图。
+        window = match.group(0)
+        for img in re.finditer(r'<img[^>]+(?:data-src|data-original|src)="([^"]+)"', window, re.I):
+            src = html_lib.unescape(img.group(1)).strip()
+            if not src or src.startswith("data:") or src.endswith(".svg") or "logo" in src.lower():
+                continue
+            cover = urljoin(href, src)
+            break
+        cards.append({
+            "title": text, "url": href, "cover": cover,
+            "duration": duration_text, "code": code,
+        })
+        if len(cards) >= max(1, int(limit or 24)):
+            break
+    return cards
+
+
+@register
+class JavTrailersAdapter(Adapter):
+    kind = "javtrailers"
+    aliases = ("javtrailers-com",)
+    domains = ("javtrailers.com",)
+    supports_search = True
+    asset_role = "preview"
+
+    def _headers(self, referer: str = "") -> Dict[str, str]:
+        return {
+            "User-Agent": UA,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Referer": referer or ORIGIN + "/",
+        }
+
+    def headers(self) -> Dict[str, str]:
+        return self._headers()
+
+    def _get(self, url: str, referer: str = "", playlist: bool = False) -> str:
+        last: Optional[BaseException] = None
+        for attempt in range(3):
+            try:
+                response = requests.get(url, headers=self._headers(referer), timeout=30)
+            except requests.RequestException as exc:
+                last = exc
+                if attempt < 2:
+                    time.sleep(0.4 * (attempt + 1))
+                    continue
+                raise RuntimeError(f"javtrailers 网络错误：{url}") from exc
+            status = int(getattr(response, "status_code", 0) or 0)
+            text = str(getattr(response, "text", "") or "")
+            if status in (429, 500, 502, 503, 504) and attempt < 2:
+                time.sleep(0.4 * (attempt + 1))
+                continue
+            if status >= 400:
+                raise RuntimeError(f"javtrailers HTTP {status}：{url}")
+            if not text.strip():
+                raise RuntimeError(f"javtrailers 返回空页面：{url}")
+            if playlist:
+                if "#EXTM3U" not in text[:80].upper():
+                    raise RuntimeError(f"javtrailers 播放列表不是 m3u8：{url}")
+            elif "just a moment" in text[:4000].lower():
+                raise RuntimeError("javtrailers 返回 Cloudflare 挑战页，未拿到内容")
+            return text
+        raise last or RuntimeError(f"javtrailers 请求失败：{url}")
+
+    def _item(self, raw: dict) -> CatalogItem:
+        duration = str(raw.get("duration") or "")
+        sub = "预告" + (f" · 正片 {duration}" if duration else "")
+        return CatalogItem(
+            title=str(raw.get("title") or ""),
+            url=str(raw.get("url") or ""),
+            cover=str(raw.get("cover") or ""),
+            sub=sub,
+            source_id=self.source.id, source_name=self.source.name, kind=self.kind,
+            extra={"episode_count": "0", "preview": "1",
+                   "work_duration": duration, "product_code": str(raw.get("code") or "")},
+            asset_role="preview",
+            product_code=str(raw.get("code") or ""),
+        )
+
+    def _page(self, url: str, label: str, page_no: int) -> CatalogPage:
+        raw_page = self._get(url, referer=ORIGIN + "/")
+        raw = _parse_cards(raw_page, url, 24)
+        items = [self._item(x) for x in raw]
+        if not items:
+            raise RuntimeError("javtrailers 页面没有可识别预告（站点可能改版）")
+        # 预告源只取首屏：它只是正片的附属资产，不能靠 2 万页把聚合页数撑爆。
+        return CatalogPage(
+            sections=[Section(label, items, f"预告 · 第 {page_no} 页 · {len(items)} 条")],
+            pages=1, page=page_no,
+            note=f"javtrailers 预告源 · 第 {page_no} 页 · {len(items)} 条",
+        )
+
+    def discover(self, sort: str = "updated", page: int = 1) -> CatalogPage:
+        return self._page(f"{ORIGIN}{VIDEO_PATH}?page=1", self.source.name, 1)
+
+    def search(self, keyword: str, page: int = 1) -> CatalogPage:
+        keyword = str(keyword or "").strip()
+        if not keyword:
+            return CatalogPage(sections=[Section("搜索", [], "请输入番号或关键词")],
+                               pages=1, page=1, note="请输入番号或关键词")
+        url = f"{ORIGIN}{SEARCH_PATH.format(q=quote(keyword, safe=''))}?page=1"
+        return self._page(url, f"搜索“{keyword}”", 1)
+
+    def _hls(self, page: str) -> Tuple[List[dict], str]:
+        """返回清晰度行和最终落地的子列表；子列表才是缓存键。"""
+        urls = _hls_urls(page)
+        if not urls:
+            raise RuntimeError("javtrailers 详情页没有公开 free preview 列表")
+        master = urls[0]
+        text = self._get(master, referer=ORIGIN + "/", playlist=True)
+        playlist = parse_playlist(text, master)
+        if playlist.is_master:
+            rows = []
+            for variant in playlist.variants:
+                attrs = str(variant.get("attrs") or "")
+                res = re.search(r"RESOLUTION=(\d{3,4})x(\d{3,4})", attrs, re.I)
+                quality = res.group(2) if res else ""
+                rows.append({"url": str(variant.get("url") or ""),
+                             "quality": quality,
+                             "name": f"{quality}p" if quality else "线路"})
+            if not rows:
+                raise RuntimeError("javtrailers 主列表没有清晰度子列表")
+            rows.sort(key=lambda r: int(r.get("quality") or 0), reverse=True)
+            return rows, rows[0]["url"]
+        return [{"url": master, "quality": "", "name": "自动"}], master
+
+    def _preview_duration_ms(self, child_url: str) -> int:
+        try:
+            text = self._get(child_url, referer=ORIGIN + "/", playlist=True)
+            playlist = parse_playlist(text, child_url)
+            return int(sum(max(0.0, float(seg.duration or 0.0)) for seg in playlist.segments) * 1000)
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def detail(self, url: str) -> TitleDetail:
+        page_url = urljoin(ORIGIN + "/", url)
+        page = self._get(page_url, referer=ORIGIN + "/")
+        title = _page_title(page)
+        code = _code(title)
+        if not title or not code:
+            raise RuntimeError("javtrailers 详情页缺少标题或番号")
+        cover = _meta(page, "og:image")
+        desc = _meta(page, "og:description") or _meta(page, "description")
+        work_ms = _work_duration(page)
+        rows, child = self._hls(page)
+        preview_ms = self._preview_duration_ms(child)
+        meta = "预告"
+        if work_ms:
+            meta += f" · 正片 {_clock(work_ms)}"
+        if preview_ms:
+            meta += f" · 预告 {_clock(preview_ms)}"
+        asset = PreviewAsset(
+            title=title, url=page_url, source_id=self.source.id,
+            source_name=self.source.name, kind=self.kind, cover=cover,
+            duration_ms=preview_ms, desc=desc, product_code=code,
+            note=f"javtrailers free preview · {rows[0].get('name') or '线路'}",
+        )
+        return TitleDetail(
+            title=title, cover=cover, desc=desc, meta=meta,
+            source_id=self.source.id, source_name=self.source.name, kind=self.kind,
+            url=page_url, page_url=page_url, seasons=[], note=asset.note,
+            asset_role="preview", product_code=code, previews=[asset], preview_only=True,
+        )
+
+    def resolve(self, episode: Episode, line: int = 0, quality: str = "") -> PlaySpec:
+        cache = getattr(self, "_resolve_cache", None)
+        if cache is None:
+            cache = {}
+            self._resolve_cache = cache
+        key = (str(episode.url), int(line or 0))
+        hit = cache.get(key)
+        if hit and time.time() - hit[0] < 90:
+            return hit[1]
+        page_url = urljoin(ORIGIN + "/", episode.url)
+        page = self._get(page_url, referer=ORIGIN + "/")
+        rows, child = self._hls(page)
+        chosen = rows[min(max(0, int(line or 0)), len(rows) - 1)]
+        spec = PlaySpec(
+            kind="hls", url=child, headers=self._headers(page_url),
+            quality=str(chosen.get("quality") or ""), note="javtrailers free preview",
+            lines=[{"name": str(row.get("name") or "线路"), "url": str(row.get("url") or "")}
+                   for row in rows],
+            title=str(episode.name or "预告"),
+        )
+        cache[key] = (time.time(), spec)
+        return spec
+
+    def fetch_cover(self, url: str) -> bytes:
+        if not url:
+            return b""
+        response = requests.get(url, headers=self._headers(ORIGIN + "/"), timeout=20)
+        response.raise_for_status()
+        return response.content
+
+    def probe_keyword(self, title: str) -> str:
+        return _code(title) or str(title or "").strip()[:6] or "预告"
+
+    def contract(self) -> Dict[str, object]:
+        data = dict(super().contract())
+        data.update({
+            "paging": True,
+            "asset_role": "preview",
+            "search_mode": "html",
+            "search_paging": "site /search/<q> (first page only for preview assets)",
+            "note": "只提供公开 free preview；作为正片附属资产，不建第二部作品",
+        })
+        return data

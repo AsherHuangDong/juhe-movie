@@ -23,7 +23,7 @@ from .. import library_health as lib_health
 from ..categories import (CATEGORY_LABELS, CATEGORY_ORDER, DEFAULT_VIEW_CATEGORY,
                           VIEW_CATEGORY_ORDER, category_label, normalize_category)
 from ..config import DATA_DIR, Settings
-from ..domain import CatalogItem, Episode, TitleDetail
+from ..domain import CatalogItem, Episode, PreviewAsset, TitleDetail
 from ..errors import ErrorInfo, humanize_error
 from ..history import HistoryEntry, HistoryStore, normalize_title
 from ..health import SourceHealthStore, health_text, health_tip, probe_source, probe_sources
@@ -936,9 +936,17 @@ class SourceChoice(QFrame):
 
 
 
+def _clock_ms(ms: int) -> str:
+    sec = max(0, int(ms or 0) // 1000)
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
 class DetailPage(QWidget):
     backRequested = Signal()
     playSeries = Signal(object, str, int, object)  # TitleDetail, source_id, index, variants
+    playPreview = Signal(object, str, object)  # TitleDetail(正片), source_id, PreviewAsset
     downloadEpisodes = Signal(str, object, str)  # source_id, list[Episode], 剧名
     toast = Signal(str)
 
@@ -949,6 +957,8 @@ class DetailPage(QWidget):
         self.detail: Optional[TitleDetail] = None
         self.source_id = ""
         self.url = ""
+        self.previews: List[PreviewAsset] = []
+        self._seed_previews: List[PreviewAsset] = []
         self.ep_buttons: List[EpisodeButton] = []
         self.season_buttons: List[QPushButton] = []
         self._season_idx = 0
@@ -975,6 +985,10 @@ class DetailPage(QWidget):
         self.btn_back.clicked.connect(self.backRequested.emit)
         self.crumb = QLabel("")
         self.crumb.setObjectName("Mute")
+        # 长标题（尤其日文无空格连写）不能把详情页最小宽度撑到窗口外；
+        # 让面包屑吃可用宽度，完整标题放 tooltip。
+        self.crumb.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.crumb.setMinimumWidth(0)
         top.addWidget(self.btn_back)
         top.addWidget(self.crumb)
         top.addStretch(1)
@@ -998,7 +1012,8 @@ class DetailPage(QWidget):
     # ---------------------------------------------------------- 加载
     def open(self, source_id: str, url: str,
              prefer: Optional[Tuple[int, int]] = None,
-             variants: Optional[List[CatalogItem]] = None) -> None:
+             variants: Optional[List[CatalogItem]] = None,
+             previews: Optional[List[PreviewAsset]] = None) -> None:
         self.source_id = source_id
         self.url = url
         self._prefer = prefer
@@ -1006,6 +1021,8 @@ class DetailPage(QWidget):
             self.variants = list(variants)
         else:
             self.variants = []
+        self._seed_previews = list(previews or [])
+        self.previews = list(self._seed_previews)
         self.setProperty("copyLink", url)
         self.detail = None
         self._known = {}
@@ -1027,7 +1044,20 @@ class DetailPage(QWidget):
 
         def work():
             rows: List[TitleDetail] = []
+            previews: List[PreviewAsset] = list(self._seed_previews)
+            preview_detail: Optional[TitleDetail] = None
             loaded: set[str] = set()
+
+            def add_preview(asset: PreviewAsset) -> None:
+                if not asset.url:
+                    return
+                for i, old in enumerate(previews):
+                    if old.url == asset.url and old.source_id == asset.source_id:
+                        if int(asset.duration_ms or 0) > int(old.duration_ms or 0):
+                            previews[i] = asset
+                        return
+                previews.append(asset)
+
             for sid, link, name in seeds:
                 if sid in loaded:
                     continue
@@ -1035,7 +1065,11 @@ class DetailPage(QWidget):
                     d = self.catalog.detail(sid, link)
                 except Exception:  # noqa: BLE001
                     continue
+                for asset in list(getattr(d, "previews", []) or []):
+                    add_preview(asset)
                 if not d.all_episodes:
+                    if getattr(d, "asset_role", "") == "preview" and preview_detail is None:
+                        preview_detail = d
                     continue
                 if not d.source_id:
                     d.source_id = sid
@@ -1043,27 +1077,44 @@ class DetailPage(QWidget):
                     d.source_name = name or sid
                 rows.append(d)
                 loaded.add(sid)
-            if not rows:
+            if not rows and preview_detail is None:
                 d = self.catalog.detail(source_id, url)
                 if not d.source_id:
                     d.source_id = source_id
-                rows = [d]
+                for asset in list(getattr(d, "previews", []) or []):
+                    add_preview(asset)
+                if getattr(d, "asset_role", "") == "preview" or d.previews:
+                    preview_detail = d
+                else:
+                    rows = [d]
+            # 从发现页带来的预告只有 URL/封面，时长要进详情页补；继续观看
+            # 直接进来时则完全按番号补一次。
+            if rows and (not previews or any(not int(a.duration_ms or 0) for a in previews)):
+                try:
+                    for asset in self.catalog.previews_for(rows[0].title):
+                        add_preview(asset)
+                except Exception:  # noqa: BLE001
+                    pass
             quality = self._probe_qualities(rows) if len(rows) > 1 else {}
-            return rows, quality
+            return rows, quality, previews, preview_detail
 
         def ok(result: object) -> None:
             if gen != self._load_gen:
                 return  # 旧详情的异步结果晚到，不能覆盖当前页
             self.loading.hide()
-            rows, quality = result  # type: ignore[misc]
-            if not rows:
+            rows, quality, previews, preview_detail = result  # type: ignore[misc]
+            self.previews = list(previews or [])
+            if not rows and preview_detail is None:
                 self.loading.setText("加载失败：没有拿到详情")
                 self.loading.show()
                 return
             self._known = {str(d.source_id): d for d in rows if d.all_episodes}
             self._quality = dict(quality or {})
-            primary = pick_primary(rows, self._quality) or rows[0]
-            self._render(primary)  # type: ignore[arg-type]
+            if rows:
+                primary = pick_primary(rows, self._quality) or rows[0]
+                self._render(primary)  # type: ignore[arg-type]
+            else:
+                self._render(preview_detail)  # type: ignore[arg-type]
 
         def bad(msg: str) -> None:
             if gen != self._load_gen:
@@ -1116,13 +1167,16 @@ class DetailPage(QWidget):
             lay.deleteLater()
 
     def show_detail(self, detail: TitleDetail, source_id: str, url: str = "",
-                    variants: Optional[List[CatalogItem]] = None) -> None:
+                    variants: Optional[List[CatalogItem]] = None,
+                    previews: Optional[List[PreviewAsset]] = None) -> None:
         """用已加载的详情直接渲染，避免从继续观看进入时再请求一次。"""
         self._load_gen += 1
         self._prefer = None
         self.source_id = source_id
         self.url = url or detail.url or detail.page_url
         self.variants = list(variants or [])
+        self.previews = list(previews or getattr(detail, "previews", []) or [])
+        self._seed_previews = list(self.previews)
         self._known = {}
         if not detail.source_id:
             detail.source_id = source_id
@@ -1152,8 +1206,16 @@ class DetailPage(QWidget):
             self._known[sid] = detail
         self._history_map = self.history.for_detail(detail)
         latest = self.history.latest_for_detail(detail)
+        if self.previews and not detail.asset_role == "preview":
+            try:
+                wid = self.history.content.match_title(detail.title)
+                for asset in self.previews:
+                    self.history.content.bind_preview(asset, wid)
+            except Exception:  # noqa: BLE001
+                pass
         self.setProperty("copyLink", detail.url or self.url)
         self.crumb.setText(detail.title)
+        self.crumb.setToolTip(detail.title)
 
         info = QHBoxLayout()
         info.setSpacing(18)
@@ -1168,6 +1230,10 @@ class DetailPage(QWidget):
         title = QLabel(detail.title)
         title.setStyleSheet("font-size:22px; font-weight:700;")
         title.setWordWrap(True)
+        # 与面包屑同理：标题可换行，但不得用 sizeHint 把页面撑宽。
+        title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Minimum)
+        title.setMinimumWidth(0)
+        title.setToolTip(detail.title)
         title.setProperty("copyLink", detail.url or self.url)
         title_row = QHBoxLayout()
         title_row.setSpacing(8)
@@ -1207,32 +1273,78 @@ class DetailPage(QWidget):
         acts = QHBoxLayout()
         acts.setSpacing(10)
         has_resume = resume_index >= 0
-        self.btn_play = primary("▶  播放")
-        self.btn_play.setFixedHeight(36)
-        self.btn_play.setToolTip("播放当前选中集；未选择时从第 1 集开始")
-        self.btn_play.clicked.connect(self._play_selected_or_first)
-        acts.addWidget(self.btn_play)
-        if has_resume:
-            self.btn_resume = ghost("继续观看")
-            self.btn_resume.setFixedHeight(36)
-            self.btn_resume.setToolTip(f"{latest.episode_text} · {latest.progress_text}")
-            self.btn_resume.clicked.connect(
-                lambda: self._play_context(latest.season_no, latest.episode_no))
-            acts.addWidget(self.btn_resume)
-        self.btn_sel_all = ghost("全选")
-        self.btn_sel_none = ghost("清空")
-        self.btn_sel_all.clicked.connect(lambda: self._toggle_all(True))
-        self.btn_sel_none.clicked.connect(lambda: self._toggle_all(False))
-        self.btn_dl = ghost("下载选中")
-        self.btn_dl.clicked.connect(self._download_selected)
-        self.sel_label = QLabel("已选 0 集")
-        self.sel_label.setObjectName("Mute")
-        acts.addWidget(self.btn_sel_all)
-        acts.addWidget(self.btn_sel_none)
-        acts.addWidget(self.btn_dl)
-        acts.addWidget(self.sel_label)
-        acts.addStretch(1)
-        right.addLayout(acts)
+        preview_only = bool(detail.asset_role == "preview" or not detail.all_episodes)
+        if preview_only:
+            asset = self.previews[0] if self.previews else None
+            text = "▶  播放预告"
+            if asset and asset.duration_ms:
+                text = f"▶  播放预告 {_clock_ms(asset.duration_ms)}"
+            self.btn_play = primary(text)
+            self.btn_play.setFixedHeight(36)
+            self.btn_play.setToolTip("播放当前片源提供的预告/视频简介；不会写正片进度")
+            if asset is not None:
+                self.btn_play.clicked.connect(lambda: self._play_preview_asset(asset))
+            else:
+                self.btn_play.setEnabled(False)
+            acts.addWidget(self.btn_play)
+            self.btn_sel_all = ghost("全选")
+            self.btn_sel_none = ghost("清空")
+            self.btn_dl = ghost("下载选中")
+            self.sel_label = QLabel("暂无正片")
+            self.sel_label.setObjectName("Mute")
+            self.btn_sel_all.hide()
+            self.btn_sel_none.hide()
+            self.btn_dl.hide()
+            self.sel_label.setToolTip("当前片源只有预告，不提供正片全集下载")
+            acts.addWidget(self.sel_label)
+            acts.addStretch(1)
+            right.addLayout(acts)
+        else:
+            self.btn_play = primary("▶  播放")
+            self.btn_play.setFixedHeight(36)
+            self.btn_play.setToolTip("播放当前选中集；未选择时从第 1 集开始")
+            self.btn_play.clicked.connect(self._play_selected_or_first)
+            acts.addWidget(self.btn_play)
+            if has_resume:
+                self.btn_resume = ghost("继续观看")
+                self.btn_resume.setFixedHeight(36)
+                self.btn_resume.setToolTip(f"{latest.episode_text} · {latest.progress_text}")
+                self.btn_resume.clicked.connect(
+                    lambda: self._play_context(latest.season_no, latest.episode_no))
+                acts.addWidget(self.btn_resume)
+            self.btn_sel_all = ghost("全选")
+            self.btn_sel_none = ghost("清空")
+            self.btn_sel_all.clicked.connect(lambda: self._toggle_all(True))
+            self.btn_sel_none.clicked.connect(lambda: self._toggle_all(False))
+            self.btn_dl = ghost("下载选中")
+            self.btn_dl.clicked.connect(self._download_selected)
+            self.sel_label = QLabel("已选 0 集")
+            self.sel_label.setObjectName("Mute")
+            acts.addWidget(self.btn_sel_all)
+            acts.addWidget(self.btn_sel_none)
+            acts.addWidget(self.btn_dl)
+            acts.addWidget(self.sel_label)
+            acts.addStretch(1)
+            right.addLayout(acts)
+
+        if self.previews and not preview_only:
+            prow = QHBoxLayout()
+            prow.setSpacing(8)
+            tag = QLabel("预告")
+            tag.setStyleSheet(f"color:{C['accent_hi']}; font-size:12px; font-weight:700;")
+            prow.addWidget(tag)
+            for asset in self.previews[:2]:
+                label = "▶ 预告"
+                if asset.duration_ms:
+                    label += f" {_clock_ms(asset.duration_ms)}"
+                btn = ghost(label)
+                btn.setFixedHeight(30)
+                btn.setToolTip(f"{asset.source_name or asset.source_id} 提供的预告/视频简介\n"
+                               "预览进度独立，不覆盖正片进度")
+                btn.clicked.connect(lambda _=False, a=asset: self._play_preview_asset(a))
+                prow.addWidget(btn)
+            prow.addStretch(1)
+            right.addLayout(prow)
 
         desc = QLabel(detail.desc or "暂无简介")
         desc.setWordWrap(True)
@@ -1246,7 +1358,32 @@ class DetailPage(QWidget):
         wrap.setLayout(info)
         self.body_lay.addWidget(wrap)
 
-        # 选集
+        # 选集；预告详情没有集，只显示一条明确的“暂无正片”说明。
+        if preview_only:
+            eps_head = SectionHeader("预告/视频简介", "当前片源只提供附属资产，不占集号")
+            self.body_lay.addWidget(eps_head)
+            note = QLabel("当前片源只有预告，暂无正片全集。可在搜索结果里换一个带正片的片源。")
+            note.setWordWrap(True)
+            note.setStyleSheet(f"color:{C['text_dim']}; font-size:12px;")
+            self.body_lay.addWidget(note)
+            if self.previews:
+                row = QHBoxLayout()
+                asset = self.previews[0]
+                btn = ghost("▶ 播放当前预告")
+                btn.clicked.connect(lambda: self._play_preview_asset(asset))
+                row.addWidget(btn)
+                src = QLabel(f"{asset.source_name or asset.source_id} · 公开 free preview")
+                src.setStyleSheet(f"color:{C['text_dim']}; font-size:11px;")
+                row.addWidget(src)
+                row.addStretch(1)
+                holder = QWidget()
+                holder.setLayout(row)
+                self.body_lay.addWidget(holder)
+            self.body_lay.addStretch(1)
+            self._prefer = None
+            QTimer.singleShot(0, lambda: self.scroll.verticalScrollBar().setValue(0))
+            return
+
         eps_head = SectionHeader("选集", f"共 {len(detail.all_episodes)} 集 · 单击播放，Ctrl + 单击多选")
         self.body_lay.addWidget(eps_head)
 
@@ -1321,7 +1458,8 @@ class DetailPage(QWidget):
     def _switch_source(self, detail: TitleDetail) -> None:
         season_no, episode_no = self._switch_context()
         self.open(detail.source_id, detail.url or detail.page_url,
-                  prefer=(season_no, episode_no), variants=self.variants)
+                  prefer=(season_no, episode_no), variants=self.variants,
+                  previews=self.previews)
 
     @staticmethod
     def _detail_variant(detail: TitleDetail) -> CatalogItem:
@@ -1356,7 +1494,7 @@ class DetailPage(QWidget):
             return
         season_no, episode_no = self._switch_context()
         self.open(item.source_id, item.url, prefer=(season_no, episode_no),
-                  variants=self.variants)
+                  variants=self.variants, previews=self.previews)
 
     def _rebuild_variants(self) -> List[CatalogItem]:
         """播放页源下拉用：按已加载详情重建，不再依赖详情页的源卡片。"""
@@ -1402,6 +1540,9 @@ class DetailPage(QWidget):
         """后台补齐同剧其它源，只用于集数与画质决策，不再渲染“播放源”卡片。"""
         content = self.history.content
         work_id = content.bind_detail(detail, self.source_id or detail.source_id)
+        if work_id:
+            for asset in self.previews:
+                content.bind_preview(asset, work_id)
         key = normalize_title(detail.title)
         cached = self._same_cache.get(work_id)
         if cached is not None:
@@ -1507,6 +1648,13 @@ class DetailPage(QWidget):
             return
         self._rebuild_variants()
         self.playSeries.emit(target, target.source_id or self.source_id, idx, self.variants)
+
+    def _play_preview_asset(self, asset: PreviewAsset) -> None:
+        if not self.detail or not asset:
+            return
+        parent = self.detail
+        sid = str(asset.source_id or self.source_id)
+        self.playPreview.emit(parent, sid, asset)
 
     def _play_context(self, season_no: int, episode_no: int) -> None:
         if not self.detail:

@@ -24,6 +24,24 @@ class Source:
 
 
 @dataclass
+class PreviewAsset:
+    """一部作品的附属预告/视频简介；不是第二部作品，也不占集号。"""
+
+    title: str
+    url: str
+    source_id: str = ""
+    source_name: str = ""
+    kind: str = ""
+    cover: str = ""
+    duration_ms: int = 0
+    desc: str = ""
+    product_code: str = ""
+    text_only: bool = False
+    note: str = ""
+    asset_role: str = "preview"
+
+
+@dataclass
 class CatalogItem:
     title: str
     url: str
@@ -36,10 +54,19 @@ class CatalogItem:
     # 作品级收敛：同一部剧在发现/搜索里只出一张卡，variants 保存各片源入口。
     work_id: int = 0
     variants: List["CatalogItem"] = field(default_factory=list)
+    # 预告源：feature 是正片，preview 是附属资产；preview 不单独成卡。
+    asset_role: str = "feature"
+    product_code: str = ""
+    previews: List[PreviewAsset] = field(default_factory=list)
+    preview_only: bool = False
 
     @property
     def source_count(self) -> int:
         return len(self.variants) if self.variants else 1
+
+    @property
+    def has_preview(self) -> bool:
+        return bool(self.previews)
 
 
 @dataclass
@@ -83,6 +110,7 @@ class Episode:
     episode_id: int = 0
     locked: bool = False
     duration: int = 0
+    role: str = "feature"
 
 
 @dataclass
@@ -106,10 +134,19 @@ class TitleDetail:
     seasons: List[Season] = field(default_factory=list)
     page_url: str = ""
     note: str = ""
+    # 作品身份与附属资产：feature=正片，preview=预告；预告不参与集号/继续观看。
+    asset_role: str = "feature"
+    product_code: str = ""
+    previews: List[PreviewAsset] = field(default_factory=list)
+    preview_only: bool = False
 
     @property
     def all_episodes(self) -> List[Episode]:
         return [ep for s in self.seasons for ep in s.episodes]
+
+    @property
+    def is_preview(self) -> bool:
+        return self.asset_role == "preview"
 
 
 @dataclass

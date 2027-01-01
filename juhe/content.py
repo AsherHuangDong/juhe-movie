@@ -72,7 +72,53 @@ CREATE TABLE IF NOT EXISTS source_ref (
     updated_at REAL DEFAULT 0,
     PRIMARY KEY(work_id, source_id, source_url)
 );
+CREATE TABLE IF NOT EXISTS asset (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    work_id       INTEGER DEFAULT 0,
+    parent_work_id INTEGER DEFAULT 0,
+    asset_role    TEXT NOT NULL DEFAULT 'preview',
+    source_id     TEXT NOT NULL,
+    source_url    TEXT NOT NULL,
+    title         TEXT DEFAULT '',
+    product_code  TEXT DEFAULT '',
+    duration_ms   INTEGER DEFAULT 0,
+    updated_at    REAL DEFAULT 0,
+    UNIQUE(work_id, source_id, source_url, asset_role)
+);
+CREATE INDEX IF NOT EXISTS idx_asset_work ON asset(work_id);
+CREATE INDEX IF NOT EXISTS idx_asset_code ON asset(product_code);
 """
+
+_CODE_RE = re.compile(
+    r"(?<![A-Za-z0-9])([A-Za-z0-9]{2,12})[-_ ](\d{2,6})(?![0-9])")
+
+
+def product_code(title: str) -> str:
+    """从标题里取番号（SNOS-377 / MIRD-281），用于跨源作品身份。
+
+    只认“字母数字前缀-数字”的明确形态；找不到就返回空，绝不猜。
+    """
+    text = unicodedata.normalize("NFKC", str(title or ""))
+    for match in _CODE_RE.finditer(text):
+        prefix = match.group(1).upper()
+        if prefix.isdigit() or not any(ch.isalpha() for ch in prefix):
+            continue
+        stripped = prefix.lstrip("0123456789")
+        return f"{stripped or prefix}-{match.group(2)}"
+    return ""
+
+
+def product_code_aliases(title: str) -> List[str]:
+    """番号的等价写法；DLDSS-670 与 1DLDSS-670 视为同一部作品。"""
+    code = product_code(title)
+    if not code:
+        return []
+    out = [code]
+    prefix, _, digits = code.partition("-")
+    stripped = prefix.lstrip("0123456789")
+    if stripped and stripped != prefix:
+        out.append(f"{stripped}-{digits}")
+    return out
 
 
 def normalize_title(title: str) -> str:
@@ -295,6 +341,8 @@ class ContentStore:
         now = time.time()
         with self._lock:
             self._ensure_alias(wid, detail.title, source_id, url, confidence)
+            for code in product_code_aliases(detail.title):
+                self._ensure_alias(wid, code, source_id, url, 1.0)
             for si, season in enumerate(detail.seasons, 1):
                 sno = int(si)
                 self._conn.execute(
@@ -317,9 +365,52 @@ class ContentStore:
                 if season.url:
                     self.link_source(wid, source_id, season.url, detail.title, sno)
             self.link_source(wid, source_id, url, detail.title, 1)
+            for preview in list(detail.previews or []):
+                self._bind_asset_locked(preview, parent_work_id=wid, now=now)
             self._conn.execute("UPDATE work SET updated_at=? WHERE id=?", (now, wid))
             self._conn.commit()
         return wid
+
+    def _bind_asset_locked(self, asset, parent_work_id: int = 0, now: float = 0.0) -> int:
+        """预览/视频简介作为附属资产落库；不建 work，不占集号。"""
+        source_id = str(getattr(asset, "source_id", "") or "")
+        source_url = str(getattr(asset, "url", "") or "")
+        if not source_id or not source_url:
+            return 0
+        role = str(getattr(asset, "asset_role", "") or "preview")
+        code = str(getattr(asset, "product_code", "") or "") or product_code(
+            str(getattr(asset, "title", "") or ""))
+        cur = self._conn.execute(
+            """INSERT INTO asset(work_id,parent_work_id,asset_role,source_id,source_url,
+                                 title,product_code,duration_ms,updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(work_id,source_id,source_url,asset_role) DO UPDATE SET
+                 parent_work_id=excluded.parent_work_id, title=excluded.title,
+                 product_code=excluded.product_code, duration_ms=excluded.duration_ms,
+                 updated_at=excluded.updated_at""",
+            (int(parent_work_id or 0), int(parent_work_id or 0), role, source_id, source_url,
+             str(getattr(asset, "title", "") or ""), code,
+             int(getattr(asset, "duration_ms", 0) or 0), now or time.time()),
+        )
+        return int(cur.lastrowid or 0)
+
+    def bind_preview(self, asset, parent_work_id: int = 0) -> int:
+        """公开写入口：把一条预告挂到已有作品；parent_work_id 为 0 时只存资产。"""
+        with self._lock:
+            aid = self._bind_asset_locked(asset, parent_work_id=parent_work_id)
+            self._conn.commit()
+        return aid
+
+    def previews_for(self, work_id: int) -> List[dict]:
+        if not work_id:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM asset WHERE parent_work_id=? AND asset_role='preview' "
+                "ORDER BY updated_at DESC,id DESC",
+                (int(work_id),),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def resolve_episode(self, title: str, season_no: int, episode_no: int,
                         source_id: str = "", source_url: str = "",
@@ -391,6 +482,9 @@ class ContentStore:
                 (dst, time.time(), src))
             self._conn.execute("DELETE FROM source_ref WHERE work_id=?", (src,))
             self._conn.execute("DELETE FROM alias WHERE work_id=?", (src,))
+            self._conn.execute(
+                "UPDATE asset SET work_id=?, parent_work_id=? WHERE work_id=? OR parent_work_id=?",
+                (dst, dst, src, src))
             self._conn.execute("DELETE FROM work WHERE id=?", (src,))
             self._conn.execute("UPDATE work SET updated_at=? WHERE id=?", (time.time(), dst))
             self._conn.commit()
@@ -399,7 +493,7 @@ class ContentStore:
     def stats(self) -> Dict[str, int]:
         with self._lock:
             out = {}
-            for name in ("work", "season", "episode", "alias", "source_ref"):
+            for name in ("work", "season", "episode", "alias", "source_ref", "asset"):
                 out[name] = int(self._conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0])
         return out
 
