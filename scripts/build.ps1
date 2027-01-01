@@ -136,7 +136,8 @@ $Readme = @"
 Set-Content -LiteralPath (Join-Path $Stage "使用说明.txt") -Value $Readme -Encoding UTF8
 
 $Zip = Join-Path $Release "juhe-movie-$Version-win64.zip"
-Compress-Archive -LiteralPath $Stage -DestinationPath $Zip -CompressionLevel Optimal
+& $Python (Join-Path $PSScriptRoot "make_zip.py") $Stage $Zip
+if ($LASTEXITCODE -ne 0) { throw "生成确定性 zip 失败" }
 $Hash = (Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash.ToLowerInvariant()
 Set-Content -LiteralPath "$Zip.sha256" -Value "$Hash  $(Split-Path -Leaf $Zip)" -Encoding UTF8
 
