@@ -234,6 +234,38 @@ class WorkAggregateTest(unittest.TestCase):
             {x.url for x in p1.sections[0].items} & {x.url for x in p2.sections[0].items})
         self.assertIn("预告源 首页", p1.note)
 
+    def test_tail_page_reads_only_last_pages(self) -> None:
+        s1 = Source("a", "甲源", "https://a.test")
+        s2 = Source("b", "乙源", "https://b.test")
+        a = _Adapter(s1, [_item(f"甲{i}", f"a{i}", "a", "甲源") for i in range(72)],
+                     pages=3)
+        b = _Adapter(s2, [_item(f"乙{i}", f"b{i}", "b", "乙源") for i in range(48)],
+                     pages=2)
+        calls = []
+        a.discover = lambda sort="updated", page=1: (calls.append(("a", page)), a._page(page))[1]
+        b.discover = lambda sort="updated", page=1: (calls.append(("b", page)), b._page(page))[1]
+        stream = _WorkStream(_Service([(s1, a), (s2, b)]), "discover", "updated")
+        stream.pages.update({"a": 3, "b": 2})
+        stream._known_pages.update({"a", "b"})
+        feed = stream.tail_page()
+        self.assertTrue(feed.tail)
+        self.assertEqual([("a", 3), ("b", 2)], calls)
+        self.assertEqual(24, len(feed.sections[0].items))
+        self.assertIn("各片源末页", feed.note)
+
+    def test_cancelled_page_raises_before_scan(self) -> None:
+        import threading
+
+        from juhe.catalog import CatalogCancelled
+
+        s1 = Source("a", "甲源", "https://a.test")
+        a = _Adapter(s1, [_item("甲", "a1", "a", "甲源")])
+        stream = _WorkStream(_Service([(s1, a)]), "discover", "updated")
+        cancel = threading.Event()
+        cancel.set()
+        with self.assertRaises(CatalogCancelled):
+            stream.get_page(2, cancel=cancel)
+
     def test_product_code_aliases_cover_leading_digit(self) -> None:
         self.assertEqual("DLDSS-670", product_code("DLDSS-670 Company Trip"))
         self.assertEqual("DLDSS-670", product_code('"1DLDSS-670" Company Trip'))

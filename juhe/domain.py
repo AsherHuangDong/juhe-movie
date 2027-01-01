@@ -98,6 +98,9 @@ class CatalogPage:
     source_total: int = 0
     source_ok: int = 0
     errors: List[Tuple["Source", str]] = field(default_factory=list)
+    # 多源聚合流的“末尾页”：不是顺序扫描出来的第 N 页，而是各片源最后一页
+    # 合并后的只读视图，避免为了看末尾把上万部作品全部扫一遍。
+    tail: bool = False
 
     @property
     def total(self) -> int:

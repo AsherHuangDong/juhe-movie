@@ -40,12 +40,20 @@ class _FakeCatalog:
         return self.searchable.get(category, True)
 
     def discover_works(self, sort="updated", page=1, exclude=None, category=None,
-                       feed_source=None):
+                       feed_source=None, cancel=None):
         self.calls.append(("discover", category, page, feed_source))
         pages = int(self.pages_by_category.get(category, 2) or 2)
         return CatalogPage(sections=[], pages=pages, page=page, aggregated=True)
 
-    def search_works(self, keyword, page=1, exclude=None, category=None):
+    def discover_tail(self, sort="updated", exclude=None, category=None,
+                      feed_source=None, cancel=None):
+        self.calls.append(("tail", category, 0, feed_source))
+        pages = int(self.pages_by_category.get(category, 2) or 2)
+        return CatalogPage(sections=[], pages=pages, page=pages, aggregated=True,
+                           tail=True)
+
+    def search_works(self, keyword, page=1, exclude=None, category=None,
+                     cancel=None):
         self.calls.append(("search", category, page, keyword))
         return CatalogPage(sections=[], pages=1, page=page, aggregated=True)
 
@@ -109,18 +117,25 @@ class DiscoverCategoryTest(unittest.TestCase):
         catalog = _FakeCatalog({
             "all": [Source("a", "全部", "https://a.test", category="drama")],
         }, searchable={"all": True})
+        catalog.pages_by_category = {"all": 5}
         page = _page(catalog)
         page.category = "all"
         page.pages = 5
         page.page = 3
         page._set_pager_enabled(True)
-        with patch.object(page, "reload") as reload:
+        with patch("juhe.ui.pages.run_async",
+                   side_effect=lambda work, ok, bad: ok(work())), \
+                patch.object(page, "reload") as reload:
             page.btn_first.click()
             reload.assert_called_once_with(1)
             reload.reset_mock()
             page.btn_last.click()
-            reload.assert_called_once_with(5)
-            reload.reset_mock()
+            reload.assert_not_called()
+            self.assertTrue(page._tail_mode)
+            self.assertEqual("tail", catalog.calls[-1][0])
+            page._tail_mode = False
+            page.page = 3
+            page._set_pager_enabled(True)
             page.page_jump.setValue(4)
             page.btn_jump.click()
             reload.assert_called_once_with(4)
@@ -343,6 +358,39 @@ class DiscoverCategoryTest(unittest.TestCase):
             page.reload(1)
             page._on_category(page.cat_group.buttons()[2])
         self.assertEqual(("discover", "other", 1, "j"), catalog.calls[-1])
+
+    def test_last_page_uses_tail_view_for_multi_source(self) -> None:
+        catalog = _FakeCatalog({
+            "drama": [Source("d", "短剧", "https://d.test", category="drama")],
+            "other": [Source("o", "其他", "https://o.test", category="other")],
+        }, searchable={"all": True})
+        catalog.pages_by_category = {"all": 418}
+        page = _page(catalog)
+        with patch("juhe.ui.pages.run_async", side_effect=lambda work, ok, bad: ok(work())):
+            page.reload(1)
+            page.btn_last.click()
+        self.assertTrue(page._tail_mode)
+        self.assertEqual(("tail", "all", 0, None), catalog.calls[-1])
+        self.assertIn("各片源末页", page.page_label.text())
+        self.assertFalse(page.btn_next.isEnabled())
+        self.assertFalse(page.btn_last.isEnabled())
+
+    def test_tail_failure_re_enables_pager(self) -> None:
+        catalog = _FakeCatalog({
+            "drama": [Source("d", "短剧", "https://d.test", category="drama")],
+            "other": [Source("o", "其他", "https://o.test", category="other")],
+        }, searchable={"all": True})
+        catalog.pages_by_category = {"all": 418}
+        page = _page(catalog)
+        with patch("juhe.ui.pages.run_async", side_effect=lambda work, ok, bad: ok(work())):
+            page.reload(1)
+        with patch("juhe.ui.pages.run_async",
+                   side_effect=lambda work, ok, bad: bad("超时")):
+            page.btn_last.click()
+        self.assertFalse(page._loading)
+        self.assertFalse(page.btn_first.isEnabled())
+        self.assertFalse(page.btn_prev.isEnabled())
+        self.assertTrue(page.btn_next.isEnabled())
 
     def test_external_source_revision_clears_discover_cache(self) -> None:
         catalog = _FakeCatalog({
