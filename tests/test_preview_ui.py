@@ -48,7 +48,7 @@ class PreviewDetailUITest(unittest.TestCase):
 
     def _feature(self, with_preview: bool = True) -> TitleDetail:
         detail = TitleDetail(
-            title="SNOS-377 正片", cover="", desc="简介", meta="单集 · 2:41:02",
+            title="SNOS-377 正片", cover="https://m.test/cover-t.jpg", desc="简介", meta="单集 · 2:41:02",
             source_id="missav", source_name="正片源", kind="missav",
             url="https://m.test/snos-377", seasons=[Season("正片", [Episode(1, "第1集", "https://m.test/1")])],
         )
@@ -56,6 +56,7 @@ class PreviewDetailUITest(unittest.TestCase):
             detail.previews = [PreviewAsset(
                 title="SNOS-377 预告", url="https://j.test/snos00377",
                 source_id="javtrailers-com", source_name="预告源", duration_ms=119_796,
+                cover="https://j.test/snos00377ps.w360.webp",
                 product_code="SNOS-377")]
         return detail
 
@@ -70,6 +71,12 @@ class PreviewDetailUITest(unittest.TestCase):
         preview_buttons = [b for b in self._buttons() if "预告" in b.text()]
         self.assertTrue(preview_buttons, [b.text() for b in self._buttons()])
         self.assertIn("01:59", preview_buttons[0].text())
+        # 预告入口与播放同排、紧跟在播放之后，不再单独占一行。
+        self.assertEqual(0, self.page.acts_layout.indexOf(self.page.btn_play))
+        self.assertEqual(1, self.page.acts_layout.indexOf(self.page.btn_preview))
+        # 详情海报优先用预告竖版封面，正片横图只做兜底。
+        self.assertEqual("https://j.test/snos00377ps.w360.webp", self.page._poster_url)
+        self.assertEqual("javtrailers-com", self.page._poster_source_id)
 
     def test_long_unbroken_title_does_not_expand_page(self) -> None:
         asset = PreviewAsset(title="SIVR-490 预告", url="https://j.test/sivr00490",

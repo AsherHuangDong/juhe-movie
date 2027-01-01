@@ -40,6 +40,15 @@ def _preview_from_item(item: CatalogItem) -> PreviewAsset:
     )
 
 
+def _apply_preview_cover(card: CatalogItem) -> None:
+    """有预告竖版海报时优先用它；正片封面（常见 16:9 横图）只做兜底。"""
+    for asset in list(card.previews or []):
+        if str(asset.cover or "").strip():
+            card.cover = str(asset.cover)
+            card.cover_source_id = str(asset.source_id or "")
+            return
+
+
 def _attach_preview(card: CatalogItem, item: CatalogItem) -> None:
     asset = _preview_from_item(item)
     if not asset.url or not asset.source_id:
@@ -47,7 +56,9 @@ def _attach_preview(card: CatalogItem, item: CatalogItem) -> None:
     if not any(a.url == asset.url and a.source_id == asset.source_id
                for a in (card.previews or [])):
         card.previews = list(card.previews or []) + [asset]
-    card.preview_only = False
+    if card.asset_role != "preview":
+        card.preview_only = False
+    _apply_preview_cover(card)
 
 
 def _same_code(a: str, b: str) -> bool:
@@ -57,7 +68,12 @@ def _same_code(a: str, b: str) -> bool:
 
 
 def _merge_variants(card: CatalogItem, incoming: CatalogItem) -> None:
-    """把同作品的另一个片源入口并进已有卡片，保留最完整的源作为默认。"""
+    """把同作品的另一个正片入口/预告并入已有卡片。
+
+    预告不是播放源：合并时先从 variants 中剔除 preview，避免一张卡把
+    预告误算成“第 2 源”；如果原先只有“仅预告”卡，收到正片后要提升为
+    正片卡，而不是继续显示“暂无正片”。
+    """
     seen = {(v.source_id, v.url) for v in card.variants}
     if (incoming.source_id, incoming.url) not in seen:
         card.variants.append(incoming)
@@ -66,7 +82,10 @@ def _merge_variants(card: CatalogItem, incoming: CatalogItem) -> None:
         if not any(a.url == preview.url and a.source_id == preview.source_id
                    for a in (card.previews or [])):
             card.previews = list(card.previews or []) + [preview]
-    variants = list(card.variants) or [card]
+    variants = [v for v in (list(card.variants) or [card])
+                if str(getattr(v, "asset_role", "feature") or "feature") != "preview"]
+    if not variants:
+        variants = [card]
     # 集数多的更完整；同集数按片源配置顺序稳定排序。
     variants.sort(key=lambda v: (-_episode_count(v), str(v.source_id)))
     best = variants[0]
@@ -80,9 +99,13 @@ def _merge_variants(card: CatalogItem, incoming: CatalogItem) -> None:
     best.variants = variants
     # 让卡片对象本身变成“默认源”的内容，但 variants 保留全部入口。
     card.title, card.url, card.cover = best.title, best.url, best.cover
+    card.cover_source_id = str(best.source_id or "")
     card.sub, card.source_id, card.source_name = best.sub, best.source_id, best.source_name
     card.kind, card.work_id = best.kind, best.work_id
+    card.asset_role = str(getattr(best, "asset_role", "feature") or "feature")
+    card.preview_only = False if card.asset_role == "feature" else bool(card.preview_only)
     card.extra = dict(best.extra)
+    _apply_preview_cover(card)
 
 
 class _WorkStream:
@@ -116,7 +139,9 @@ class _WorkStream:
         self.cards: Dict[str, CatalogItem] = {}
         self.seen: set[str] = set()
         # 预告先于正片到达时先挂起，等正片卡出现再吸附；不能自己先占一张卡。
-        self.pending_previews: Dict[str, CatalogItem] = {}
+        # 同一番号可能来自多个预告源，所以一个 key 对应一组素材。
+        self.pending_previews: Dict[str, List[CatalogItem]] = {}
+        self._previews_primed = False
         # 同一片源里标题相同但 URL 不同的条目是不同版本（如正片/無修正），
         # 不能像跨源同剧那样合并成一张卡。
         self._version_keys: Dict[str, Dict[Tuple[str, str], str]] = {}
@@ -148,6 +173,51 @@ class _WorkStream:
         self.buffers[src.id].extend(items)
         if not items or page_no >= self.pages[src.id]:
             self.exhausted.add(src.id)
+
+    def _prime_previews(self) -> None:
+        """先把预告源首页收进待吸附池，再发正片卡。
+
+        预告源通常只有 1 页；如果等它和正片流轮流取，第一页 24 张正片可能
+        已经渲染完了预告才到，角标和竖版封面就会漏在后面的页。这里把预告
+        源当作“索引源”预取，正片无论出现在第几页都能按番号吸附。
+        """
+        if self._previews_primed:
+            return
+        self._previews_primed = True
+        query_code = product_code(self.query) if self.mode == "search" else ""
+        for src in list(self.sources):
+            try:
+                ad = self.service._adapter(src.id)
+                if str(getattr(ad, "asset_role", "") or "") != "preview":
+                    continue
+                page = (ad.search(self.query, 1) if self.mode == "search"
+                        else ad.discover(self.query, 1))
+                items: List[CatalogItem] = []
+                for sec in list(getattr(page, "sections", []) or []):
+                    items.extend(list(getattr(sec, "items", []) or []))
+                self.pages[src.id] = max(1, int(getattr(page, "pages", 1) or 1))
+                self.exhausted.add(src.id)
+                self.buffers[src.id] = []
+                for item in items:
+                    if item.asset_role != "preview":
+                        continue
+                    code = _item_code(item)
+                    if self.mode == "search" and (
+                            not query_code or not _same_code(code, query_code)):
+                        continue
+                    self._queue_preview(self._key(item), item)
+            except Exception as exc:  # noqa: BLE001
+                self.exhausted.add(src.id)
+                self.errors.append((src, str(exc)[:500]))
+
+    def _queue_preview(self, key: str, item: CatalogItem) -> None:
+        group = self.pending_previews.setdefault(key, [])
+        if not any(old.url == item.url and old.source_id == item.source_id for old in group):
+            group.append(item)
+
+    def _apply_pending_previews(self, card: CatalogItem, key: str) -> None:
+        for item in self.pending_previews.pop(key, []):
+            _attach_preview(card, item)
 
     def _next_raw(self) -> Optional[CatalogItem]:
         while self.sources:
@@ -204,6 +274,7 @@ class _WorkStream:
         card = CatalogItem(
             title=item.title, url=item.url, cover=item.cover, sub=sub,
             source_id=item.source_id, source_name=item.source_name, kind=item.kind,
+            cover_source_id=item.source_id,
             extra=dict(item.extra or {}), asset_role="preview", product_code=code,
             preview_only=True, previews=[_preview_from_item(item)],
             variants=[item],
@@ -232,6 +303,7 @@ class _WorkStream:
         return max(1, int(math.ceil(total / float(self.PAGE_SIZE))))
 
     def _build_page(self, page_no: int) -> CatalogPage:
+        self._prime_previews()
         cards: List[CatalogItem] = []
         while len(cards) < self.PAGE_SIZE:
             raw = self._next_raw()
@@ -251,38 +323,40 @@ class _WorkStream:
                 if old is not None and old.asset_role != "preview":
                     _attach_preview(old, raw)
                 else:
-                    self.pending_previews[key] = raw
+                    self._queue_preview(key, raw)
                 continue
             if key in self.seen:
                 old = self.cards.get(key)
                 if old is not None:
                     _merge_variants(old, raw)
-                    pending = self.pending_previews.pop(key, None)
-                    if pending is not None:
-                        _attach_preview(old, pending)
+                    self._apply_pending_previews(old, key)
                 continue
             self.seen.add(key)
             raw.variants = [raw]
             raw.extra.setdefault("_base_sub", str(raw.sub or ""))
-            pending = self.pending_previews.pop(key, None)
-            if pending is not None:
-                _attach_preview(raw, pending)
+            self._apply_pending_previews(raw, key)
             self.cards[key] = raw
             cards.append(raw)
+
+        # 迟到的预告也要补到已经建好的正片卡上；不重复占卡。
+        for key in list(self.pending_previews):
+            old = self.cards.get(key)
+            if old is not None and old.asset_role != "preview":
+                self._apply_pending_previews(old, key)
 
         # 只有整页没有任何正片时，才把预告作为“仅预告”卡露出来；
         # 有正片时预告只做角标/二级入口，不能把发现页挤成预告列表。
         if self._finished and self.pending_previews and not cards:
-            for key, raw in list(self.pending_previews.items()):
+            for key, group in list(self.pending_previews.items()):
                 if len(cards) >= self.PAGE_SIZE:
                     break
-                if key in self.seen:
+                if key in self.seen or not group:
                     continue
                 self.seen.add(key)
-                card = self._preview_only_card(raw)
+                card = self._preview_only_card(group[0])
+                self._apply_pending_previews(card, key)
                 self.cards[key] = card
                 cards.append(card)
-                self.pending_previews.pop(key, None)
 
         if self._finished:
             pages = max(1, page_no if cards else page_no - 1)

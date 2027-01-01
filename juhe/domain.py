@@ -50,6 +50,8 @@ class CatalogItem:
     source_id: str = ""
     source_name: str = ""
     kind: str = ""
+    # 封面可能来自附属预告源（竖版海报），封面请求必须走它自己的会话。
+    cover_source_id: str = ""
     extra: Dict[str, str] = field(default_factory=dict)
     # 作品级收敛：同一部剧在发现/搜索里只出一张卡，variants 保存各片源入口。
     work_id: int = 0

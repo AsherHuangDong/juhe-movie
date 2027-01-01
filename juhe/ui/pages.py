@@ -609,7 +609,8 @@ class DiscoverPage(QWidget):
         if merged:
             flow = FlowWidget(h_spacing=12, v_spacing=14)
             for raw in merged[:MAX_CARDS]:
-                loader = (lambda u, sid=raw.source_id: self.catalog.cover_bytes(sid, u))
+                cover_sid = (getattr(raw, "cover_source_id", "") or raw.source_id)
+                loader = (lambda u, sid=cover_sid: self.catalog.cover_bytes(sid, u))
                 card = PosterCard(raw, cover_bytes=loader)
                 card.activated.connect(self._open_work)
                 flow.add(card)
@@ -1196,9 +1197,23 @@ class DetailPage(QWidget):
                 flat += 1
         return -1
 
+    def _poster_source(self, detail: TitleDetail) -> Tuple[str, str]:
+        """详情页封面优先用预告的竖版海报，没有才回退正片封面。
+
+        正片源（尤其 missav）的 cover 是 16:9 横图，塞进 210×286 的竖版
+        封面位会裁掉主体；预告源的 ``ps`` 海报本身就是竖版，观感一致。
+        """
+        assets = list(self.previews or getattr(detail, "previews", []) or [])
+        for asset in assets:
+            if str(asset.cover or "").strip():
+                return str(asset.cover), str(asset.source_id or self.source_id)
+        return str(detail.cover or ""), str(self.source_id)
+
     def _render(self, detail: TitleDetail, aggregate: bool = True) -> None:
         self._clear_body()  # 渲染前再清一次，避免任何迟到的旧布局残留
         self.detail = detail
+        if not self.previews and getattr(detail, "previews", None):
+            self.previews = list(detail.previews or [])
         sid = str(detail.source_id or self.source_id)
         if sid:
             detail.source_id = sid
@@ -1220,9 +1235,13 @@ class DetailPage(QWidget):
         info = QHBoxLayout()
         info.setSpacing(18)
 
+        poster_url, poster_sid = self._poster_source(detail)
         poster = CoverLabel(210, 286, 10)
         poster.set_text(detail.title)
-        poster.load(detail.cover, lambda u: self.catalog.cover_bytes(self.source_id, u))
+        poster.load(poster_url, lambda u, _sid=poster_sid: self.catalog.cover_bytes(_sid, u))
+        self.poster = poster
+        self._poster_url = poster_url
+        self._poster_source_id = poster_sid
         info.addWidget(poster, 0, Qt.AlignTop)
 
         right = QVBoxLayout()
@@ -1272,6 +1291,7 @@ class DetailPage(QWidget):
 
         acts = QHBoxLayout()
         acts.setSpacing(10)
+        self.acts_layout = acts
         has_resume = resume_index >= 0
         preview_only = bool(detail.asset_role == "preview" or not detail.all_episodes)
         if preview_only:
@@ -1292,6 +1312,10 @@ class DetailPage(QWidget):
             self.btn_dl = ghost("下载选中")
             self.sel_label = QLabel("暂无正片")
             self.sel_label.setObjectName("Mute")
+            for btn in (self.btn_sel_all, self.btn_sel_none, self.btn_dl):
+                btn.setFixedHeight(36)
+            self.sel_label.setFixedHeight(36)
+            self.sel_label.setAlignment(Qt.AlignVCenter)
             self.btn_sel_all.hide()
             self.btn_sel_none.hide()
             self.btn_dl.hide()
@@ -1305,6 +1329,19 @@ class DetailPage(QWidget):
             self.btn_play.setToolTip("播放当前选中集；未选择时从第 1 集开始")
             self.btn_play.clicked.connect(self._play_selected_or_first)
             acts.addWidget(self.btn_play)
+            if self.previews:
+                asset = self.previews[0]
+                label = "▶ 预告"
+                if asset.duration_ms:
+                    label += f" {_clock_ms(asset.duration_ms)}"
+                self.btn_preview = ghost(label)
+                self.btn_preview.setFixedHeight(36)
+                self.btn_preview.setToolTip(
+                    f"{asset.source_name or asset.source_id} 提供的预告/视频简介\n"
+                    "预览进度独立，不覆盖正片进度")
+                self.btn_preview.clicked.connect(
+                    lambda _=False, a=asset: self._play_preview_asset(a))
+                acts.addWidget(self.btn_preview)
             if has_resume:
                 self.btn_resume = ghost("继续观看")
                 self.btn_resume.setFixedHeight(36)
@@ -1320,31 +1357,16 @@ class DetailPage(QWidget):
             self.btn_dl.clicked.connect(self._download_selected)
             self.sel_label = QLabel("已选 0 集")
             self.sel_label.setObjectName("Mute")
+            for btn in (self.btn_sel_all, self.btn_sel_none, self.btn_dl):
+                btn.setFixedHeight(36)
+            self.sel_label.setFixedHeight(36)
+            self.sel_label.setAlignment(Qt.AlignVCenter)
             acts.addWidget(self.btn_sel_all)
             acts.addWidget(self.btn_sel_none)
             acts.addWidget(self.btn_dl)
             acts.addWidget(self.sel_label)
             acts.addStretch(1)
             right.addLayout(acts)
-
-        if self.previews and not preview_only:
-            prow = QHBoxLayout()
-            prow.setSpacing(8)
-            tag = QLabel("预告")
-            tag.setStyleSheet(f"color:{C['accent_hi']}; font-size:12px; font-weight:700;")
-            prow.addWidget(tag)
-            for asset in self.previews[:2]:
-                label = "▶ 预告"
-                if asset.duration_ms:
-                    label += f" {_clock_ms(asset.duration_ms)}"
-                btn = ghost(label)
-                btn.setFixedHeight(30)
-                btn.setToolTip(f"{asset.source_name or asset.source_id} 提供的预告/视频简介\n"
-                               "预览进度独立，不覆盖正片进度")
-                btn.clicked.connect(lambda _=False, a=asset: self._play_preview_asset(a))
-                prow.addWidget(btn)
-            prow.addStretch(1)
-            right.addLayout(prow)
 
         desc = QLabel(detail.desc or "暂无简介")
         desc.setWordWrap(True)

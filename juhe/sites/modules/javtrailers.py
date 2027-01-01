@@ -95,6 +95,28 @@ def _work_duration(page: str) -> int:
     return _parse_duration_ms(match.group(1)) if match else 0
 
 
+def _poster_cover(page: str) -> str:
+    """优先取详情页正文的竖版海报（``...ps.w360.webp``）。
+
+    ``og:image`` 是横版剧照（``...pl.w800.webp``），详情页左侧固定竖版
+    封面位用它会被裁得很丑；正文第一张 ``ps`` 图才是站点给的作品海报。
+    没有竖版图时再退回 ``og:image``，保证老页面仍能显示封面。
+    """
+    for match in re.finditer(r"<img\b[^>]*>", page or "", re.I):
+        tag = match.group(0)
+        src = ""
+        for attr in ("data-src", "src"):
+            found = re.search(rf'{attr}\s*=\s*["\']([^"\']+)', tag, re.I)
+            if found:
+                src = html_lib.unescape(found.group(1)).strip()
+                break
+        if not src or src.startswith("data:") or "logo" in src.lower():
+            continue
+        if re.search(r"ps(?:\.w\d+)?\.(?:webp|jpe?g)", src, re.I):
+            return urljoin(ORIGIN + "/", src)
+    return _meta(page, "og:image")
+
+
 def _hls_urls(page: str) -> List[str]:
     out: List[str] = []
     for match in _M3U8_RE.finditer(page or ""):
@@ -280,7 +302,7 @@ class JavTrailersAdapter(Adapter):
         code = _code(title)
         if not title or not code:
             raise RuntimeError("javtrailers 详情页缺少标题或番号")
-        cover = _meta(page, "og:image")
+        cover = _poster_cover(page)
         desc = _meta(page, "og:description") or _meta(page, "description")
         work_ms = _work_duration(page)
         rows, child = self._hls(page)

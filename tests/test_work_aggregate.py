@@ -17,8 +17,10 @@ from juhe.ui.player import PlayerPage
 
 
 def _item(title: str, url: str, sid: str, name: str, count: int = 1,
-          role: str = "feature", code: str = "", duration: str = "") -> CatalogItem:
+          role: str = "feature", code: str = "", duration: str = "",
+          cover: str = "") -> CatalogItem:
     return CatalogItem(title=title, url=url, source_id=sid, source_name=name,
+                       cover=cover,
                        sub=f"全{count}集", extra={"episode_count": str(count),
                                                   "work_duration": duration},
                        asset_role=role, product_code=code)
@@ -145,6 +147,42 @@ class WorkAggregateTest(unittest.TestCase):
         self.assertTrue(items[0].preview_only)
         self.assertEqual("仅预告 · 正片 1:26:00", items[0].sub)
         self.assertEqual(1, len(items[0].previews))
+
+    def test_preview_cover_is_vertical_and_does_not_count_as_source(self) -> None:
+        s1 = Source("missav", "正片源", "https://m.test")
+        s2 = Source("javtrailers-com", "预告源", "https://j.test")
+        a = _Adapter(s1, [_item("SNOS-377 正片", "https://m.test/m1", "missav",
+                               "正片源", 1, cover="https://m.test/cover-t.jpg")])
+        b = _Adapter(s2, [_item("SNOS-377 Trailer", "https://j.test/j1",
+                               "javtrailers-com", "预告源", 0, "preview", "SNOS-377",
+                               "2:40:00", cover="https://j.test/snos00377ps.w360.webp")],
+                     asset_role="preview")
+        feed = _WorkStream(_Service([(s1, a), (s2, b)]), "search", "SNOS-377").get_page(1)
+        card = feed.sections[0].items[0]
+        self.assertEqual(1, len(feed.sections[0].items))
+        self.assertEqual("https://j.test/snos00377ps.w360.webp", card.cover)
+        self.assertEqual("javtrailers-com", card.cover_source_id)
+        self.assertEqual(["missav"], [v.source_id for v in card.variants])
+
+    def test_preview_attaches_on_later_aggregate_page(self) -> None:
+        s1 = Source("missav", "正片源", "https://m.test")
+        s2 = Source("javtrailers-com", "预告源", "https://j.test")
+        rows = [_item(f"作品{i}", f"https://m.test/m{i}", "missav", "正片源", 1,
+                      code=f"TEST-{i}", cover=f"https://m.test/m{i}.jpg")
+                for i in range(1, 26)]
+        a = _Adapter(s1, rows, pages=2)
+        b = _Adapter(s2, [_item("TEST-25 Trailer", "https://j.test/j25",
+                               "javtrailers-com", "预告源", 0, "preview", "TEST-25",
+                               "2:00:00", cover="https://j.test/j25ps.webp")],
+                     asset_role="preview")
+        stream = _WorkStream(_Service([(s1, a), (s2, b)]), "search", "TEST-25")
+        p1 = stream.get_page(1)
+        p2 = stream.get_page(2)
+        self.assertEqual(24, len(p1.sections[0].items))
+        card = p2.sections[0].items[0]
+        self.assertEqual(1, len(card.previews))
+        self.assertEqual("https://j.test/j25ps.webp", card.cover)
+        self.assertEqual("javtrailers-com", card.cover_source_id)
 
     def test_series_preview_is_not_used_as_another_search_result(self) -> None:
         s1 = Source("missav", "正片源", "https://m.test")

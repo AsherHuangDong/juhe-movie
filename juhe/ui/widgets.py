@@ -170,7 +170,11 @@ class PosterCard(QAbstractButton):
 
         self.cover = CoverLabel(card_w - 14, int((card_w - 14) * 4 / 3))
         self.cover.set_text(item.title)
-        self.cover.load(item.cover, cover_bytes, referer=item.url)
+        cover_ref = item.url
+        first_preview = (list(getattr(item, "previews", []) or []) or [None])[0]
+        if first_preview is not None and getattr(first_preview, "cover", "") == item.cover:
+            cover_ref = getattr(first_preview, "url", "") or cover_ref
+        self.cover.load(item.cover, cover_bytes, referer=cover_ref)
         lay.addWidget(self.cover)
         count = int(getattr(item, "source_count", 1) or 1)
         if count > 1:
