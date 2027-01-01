@@ -149,6 +149,8 @@ pwsh -File .\scripts\build.ps1 -Python .\.venv-build\Scripts\python.exe
 | `juhe_library_health.json` | 本地片库体检缓存 |
 | `juhe_playback.json` | 每部作品上次成功的播放源 |
 
+直接编辑 `jy_sources.json` 后不必重启：发现页下一次加载或搜索前会按文件内容版本热加载新片源；编辑器写到一半的坏 JSON 不会把现有片源表替换成默认源。
+
 ---
 
 ## 五、功能摘要
