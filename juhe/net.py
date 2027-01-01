@@ -250,6 +250,10 @@ _hls_lock = threading.RLock()
 _hls_states: Dict[str, "_HlsState"] = {}
 _seg_meta: Dict[str, Tuple[str, int]] = {}
 _cache_meta: Dict[str, Tuple[str, int]] = {}
+# 主列表（master playlist）本身没有分片，真正预取的是某个清晰度子列表。
+# 没有这层映射时，播放页拿主列表地址查缓存永远只能得到 0。
+_hls_children: Dict[str, Tuple[str, ...]] = {}
+_hls_alias: Dict[str, str] = {}
 
 
 @dataclass
@@ -415,21 +419,65 @@ def _prefetch_hls(state: _HlsState) -> None:
         w.join()
 
 
+def _bind_hls_child(child: str) -> None:
+    """把子列表绑定到包含它的主列表；默认只认第一个实际预取的子列表。"""
+    with _hls_lock:
+        for master, children in _hls_children.items():
+            if child in children:
+                _hls_alias.setdefault(master, child)
+
+
+def _hls_state_for_key(key: str) -> Optional[_HlsState]:
+    """按主列表或子列表地址找预取状态；主列表沿 alias 找到真实子列表。"""
+    current = str(key or "")
+    seen = set()
+    with _hls_lock:
+        while current and current not in seen:
+            seen.add(current)
+            state = _hls_states.get(current)
+            if state is not None:
+                return state
+            current = _hls_alias.get(current, "")
+        # 极端情况下 alias 还没建立，但主列表的某个子列表已经有状态。
+        children = _hls_children.get(str(key or ""))
+        if children:
+            states = [_hls_states.get(child) for child in children]
+            states = [state for state in states if state is not None]
+            if states:
+                return max(states, key=lambda item: item.buffered_ms())
+    return None
+
+
 def _hls_state_for(key: str, segments: List[HlsSegment], headers: Dict[str, str]) -> _HlsState:
     with _hls_lock:
         state = _hls_states.get(key)
         if state is None:
             state = _HlsState(key=key, segments=segments, headers=dict(headers))
             _hls_states[key] = state
+        _bind_hls_child(key)
         return state
 
 
 def _retain_hls(key: str) -> None:
     with _hls_lock:
+        keep = {str(key or "")}
+        for master, children in _hls_children.items():
+            if master == key or key in children:
+                keep.add(master)
+                keep.update(children)
+        target = _hls_alias.get(str(key or ""))
+        if target:
+            keep.add(target)
         for old_key, state in list(_hls_states.items()):
-            if old_key != key:
+            if old_key not in keep:
                 state.stop.set()
                 _hls_states.pop(old_key, None)
+        for master in list(_hls_children):
+            if master not in keep:
+                _hls_children.pop(master, None)
+        for master, child in list(_hls_alias.items()):
+            if master not in keep or child not in keep:
+                _hls_alias.pop(master, None)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -531,6 +579,13 @@ class _Handler(BaseHTTPRequestHandler):
                 except Exception:
                     text = ""
                 playlist = parse_playlist(text, url)
+                if playlist.is_master and playlist.variants:
+                    children = tuple(
+                        str(row.get("url") or "") for row in playlist.variants
+                        if row.get("url"))
+                    if children:
+                        with _hls_lock:
+                            _hls_children[url] = children
                 state = (_hls_state_for(url, playlist.segments, headers)
                          if playlist.segments else None)
                 out_lines = []
@@ -603,9 +658,12 @@ class StreamServer:
         return f"http://127.0.0.1:{self.port}{_suffix(sid, url)}"
 
     def hls_buffered_ms(self, playlist_url: str) -> int:
-        """返回某条 HLS 播放列表已连续预取到的时长（毫秒）。"""
-        with _hls_lock:
-            state = _hls_states.get(str(playlist_url or ""))
+        """返回某条 HLS 播放列表已连续预取到的时长（毫秒）。
+
+        主列表没有分片，按 alias 找到实际播放/预取的子列表；否则进度条会
+        对 missav 这类 master playlist 源永远显示 0。
+        """
+        state = _hls_state_for_key(str(playlist_url or ""))
         return state.buffered_ms() if state is not None else 0
 
     def retain_hls(self, playlist_url: str) -> None:

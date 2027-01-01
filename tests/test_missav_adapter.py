@@ -65,6 +65,13 @@ DETAIL_HTML = """
 </body></html>
 """
 
+MASTER_PLAYLIST = """#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=1400000,RESOLUTION=1280x720
+720p/video.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1920x1080
+1080p/video.m3u8
+"""
+
 SEARCH_HTML = LIST_HTML + """
 <form action="" method="GET">
   <input name="page" value="1">
@@ -224,13 +231,20 @@ class MissavAdapterTest(unittest.TestCase):
         self.assertEqual(choose_hls(rows, "720")["name"], "720p")
         self.assertEqual(choose_hls([], "720"), {})
 
-    def test_resolve_returns_master_and_quality_line(self) -> None:
-        with mock.patch.object(self.a, "_get", return_value=PACKER_HTML):
+    def test_resolve_returns_media_line_and_quality_line(self) -> None:
+        with mock.patch.object(self.a, "_get", return_value=PACKER_HTML), \
+                mock.patch.object(self.a, "_playlist", return_value=MASTER_PLAYLIST):
             spec = self.a.resolve(Episode(1, "正片", "https://missav.live/cn/foo-one"))
             self.assertEqual(spec.kind, "hls")
-            self.assertTrue(spec.url.endswith("/playlist.m3u8"))
+            # 主列表没有分片，必须落到一条真实子列表，缓存进度才有键可挂。
+            self.assertTrue(spec.url.endswith("/1080p/video.m3u8"))
             self.assertEqual(len(spec.lines), 3)
+            self.assertEqual(spec.quality, "1080")
             self.assertIn("missav.live", spec.headers["Referer"])
+        with mock.patch.object(self.a, "_get", return_value=PACKER_HTML):
+            spec = self.a.resolve(
+                Episode(1, "正片", "https://missav.live/cn/foo-one"), line=1)
+            self.assertTrue(spec.url.endswith("/720p/video.m3u8"))
         with mock.patch.object(self.a, "_get", return_value=PACKER_HTML):
             spec = self.a.resolve(
                 Episode(1, "正片", "https://missav.live/cn/foo-two"), quality="720")

@@ -11,7 +11,8 @@ packer 脚本里；这里在本地解码出 `c.surrit.com` 的 HLS 地址，不�
 第 1 页，因此只认前两页）；搜索页有站点自己的 `?page=N` 分页，页数写在页码
 输入框右侧的 `/ N` 中。适配器按站点真实页码请求，不把同一页伪装成下一页。
 列表/搜索卡是单集作品，详情页只产出一个「正片」集；作品聚合、详情、播放、
-下载链路复用现有内核。
+下载链路复用现有内核。详情页解出的主列表没有分片，`resolve()` 必须落到一条
+真实清晰度子列表再交给播放器，否则缓存进度会挂在主列表上永远为 0。
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 import requests
 
 from ...domain import CatalogItem, CatalogPage, Episode, PlaySpec, Season, Section, TitleDetail
+from ...net import parse_playlist
 from ..base import Adapter, UA, register
 
 MIRROR_ORIGIN = "https://missav.live"
@@ -39,6 +41,7 @@ _TOTAL_PAGES_RE = re.compile(
 _ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 _M3U8_RE = re.compile(r'https?://[^\s"\'<>\\]+?\.m3u8[^\s"\'<>\\]*', re.I)
 _QUALITY_RE = re.compile(r"/(?:[^/]+/)?(\d{3,4})p/", re.I)
+_RESOLUTION_RE = re.compile(r"(\d{3,4})x(\d{3,4})", re.I)
 _VOID_TAGS = frozenset({
     "area", "base", "br", "col", "embed", "hr", "img", "input",
     "link", "meta", "param", "source", "track", "wbr",
@@ -294,6 +297,9 @@ def extract_hls(page: str) -> List[dict]:
         seen.add(url)
         quality_match = _QUALITY_RE.search(url)
         quality = quality_match.group(1) if quality_match else ""
+        resolution = _RESOLUTION_RE.search(url)
+        if resolution:
+            quality = resolution.group(2)
         is_master = urlsplit(url).path.endswith("/playlist.m3u8")
         name = "自动" if is_master else (f"{quality}p" if quality else "线路")
         rows.append({"url": url, "quality": quality, "name": name, "master": is_master})
@@ -313,6 +319,28 @@ def choose_hls(rows: List[dict], quality: str = "") -> dict:
     if rows:
         return max(rows, key=lambda r: int(r.get("quality") or 0))
     return {}
+
+
+def _master_variants(text: str, base_url: str) -> List[dict]:
+    """解析主列表里的清晰度子列表；主列表本身没有分片，不能拿来当缓存键。"""
+    playlist = parse_playlist(text, base_url)
+    if not playlist.is_master:
+        return []
+    rows: List[dict] = []
+    for variant in playlist.variants:
+        url = str(variant.get("url") or "")
+        if not url:
+            continue
+        attrs = str(variant.get("attrs") or "")
+        resolution = _RESOLUTION_RE.search(attrs)
+        quality = resolution.group(2) if resolution else ""
+        rows.append({
+            "url": url,
+            "quality": quality,
+            "name": f"{quality}p" if quality else "线路",
+            "master": False,
+        })
+    return rows
 
 
 @register
@@ -471,12 +499,22 @@ class MissavAdapter(Adapter):
             note="镜像 missav.live；单集作品",
         )
 
+    def _playlist(self, url: str) -> str:
+        """读取 m3u8 文本；与 HTML 页分开，避免把 m3u8 当挑战页检查。"""
+        response = requests.get(url, headers=self._headers(self._origin() + "/"), timeout=25)
+        if int(getattr(response, "status_code", 0) or 0) >= 400:
+            raise RuntimeError(f"missav 播放列表 HTTP {response.status_code}：{url}")
+        text = str(getattr(response, "text", "") or "")
+        if "#EXTM3U" not in text[:64].upper():
+            raise RuntimeError(f"missav 播放列表不是 m3u8：{url}")
+        return text
+
     def resolve(self, episode: Episode, line: int = 0, quality: str = "") -> PlaySpec:
         cache = getattr(self, "_resolve_cache", None)
         if cache is None:
             cache = {}
             self._resolve_cache = cache
-        key = (str(episode.url), str(quality or ""))
+        key = (str(episode.url), str(quality or ""), int(line or 0))
         hit = cache.get(key)
         if hit and time.time() - hit[0] < 90:
             return hit[1]
@@ -486,13 +524,28 @@ class MissavAdapter(Adapter):
             try:
                 page = self._get(page_url, referer=self._origin() + "/")
                 rows = extract_hls(page)
-                chosen = choose_hls(rows, quality=quality)
+                # line 0 走“自动”；line 1/2 对应页面里的清晰度子列表。
+                chosen = (rows[line] if 0 < line < len(rows)
+                          else choose_hls(rows, quality=quality))
                 if not chosen:
                     raise RuntimeError("详情页没有解出可播放的 m3u8（可能改版或广告页）")
+                play_url = str(chosen["url"])
+                chosen_quality = str(chosen.get("quality") or quality or "")
+                note = "镜像 missav.live"
+                # 主列表没有分片，缓存进度会一直为 0；直接选一条子列表播放，
+                # 同时避免 FFmpeg 为所有清晰度各起一路预取。
+                if chosen.get("master"):
+                    variants = _master_variants(self._playlist(play_url), play_url)
+                    if not variants:
+                        raise RuntimeError("主播放列表没有清晰度子列表")
+                    selected = max(
+                        variants, key=lambda row: int(row.get("quality") or 0))
+                    play_url = str(selected["url"])
+                    chosen_quality = str(selected.get("quality") or "")
+                    note += f" · {selected.get('name') or '线路'}"
                 spec = PlaySpec(
-                    kind="hls", url=str(chosen["url"]), headers=self._headers(page_url),
-                    quality=str(chosen.get("quality") or quality or ""),
-                    note="镜像 missav.live", lines=[
+                    kind="hls", url=play_url, headers=self._headers(page_url),
+                    quality=chosen_quality, note=note, lines=[
                         {"name": str(row.get("name") or "线路"), "url": str(row.get("url") or "")}
                         for row in rows
                     ],

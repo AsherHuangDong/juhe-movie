@@ -34,6 +34,9 @@ class HlsCacheHitTest(unittest.TestCase):
             net._cache_bytes = 0
         net._cache_meta.clear()
         net._seg_meta.clear()
+        with net._hls_lock:
+            net._hls_children.clear()
+            net._hls_alias.clear()
 
     def _state(self, key: str) -> net._HlsState:
         state = net._HlsState(key=key, segments=list(self.segments), headers={})
@@ -82,6 +85,26 @@ class HlsCacheHitTest(unittest.TestCase):
 
         self.assertFalse(state.is_cached(0))
         self.assertEqual(0, state.buffered_ms())
+
+    def test_master_playlist_reads_child_cache_progress(self) -> None:
+        master = "https://example.test/master.m3u8"
+        child = "https://example.test/720p/video.m3u8"
+        self.segments = [net.HlsSegment(url="https://example.test/seg-0.ts", duration=4.0)]
+        with net._hls_lock:
+            net._hls_children[master] = (child,)
+        state = net._hls_state_for(child, list(self.segments), {})
+        state.mark(0)
+
+        # 播放页拿主列表地址查缓存，必须沿 alias 读到子列表的真实进度。
+        self.assertEqual(4000, net.StreamServer.instance().hls_buffered_ms(master))
+        net._retain_hls(master)
+        with net._hls_lock:
+            self.assertIn(child, net._hls_states)
+            self.assertEqual(child, net._hls_alias.get(master))
+        net._retain_hls("https://example.test/other.m3u8")
+        with net._hls_lock:
+            self.assertNotIn(child, net._hls_states)
+            self.assertNotIn(master, net._hls_alias)
 
 
 if __name__ == "__main__":
