@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 APP_NAME = "聚合影库"
-VERSION = "4.4.6"
+VERSION = "4.4.7"
 BUILD_CHANNEL = "stable"
 
 
