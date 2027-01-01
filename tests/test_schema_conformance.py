@@ -92,6 +92,25 @@ class SchemaConformanceTest(unittest.TestCase):
                                     "--reports", empty_reports])
         self.assertEqual(code, 0)
 
+    def test_main_reconfigures_cp1252_stdout(self) -> None:
+        """GitHub Actions Windows 默认 cp1252，中文报告不能因此变成测试失败。"""
+        import io
+
+        raw = io.BytesIO()
+        cp1252 = io.TextIOWrapper(raw, encoding="cp1252", errors="strict")
+        old = sys.stdout
+        sys.stdout = cp1252
+        try:
+            with tempfile.TemporaryDirectory() as empty_reports:
+                code = schema_mod.main(["--fixtures", str(FIXTURES),
+                                        "--reports", empty_reports])
+            cp1252.flush()
+        finally:
+            sys.stdout = old
+            cp1252.detach()
+        self.assertEqual(code, 0)
+        self.assertIn("通过", raw.getvalue().decode("utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

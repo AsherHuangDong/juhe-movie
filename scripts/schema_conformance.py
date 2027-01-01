@@ -232,7 +232,24 @@ def collect_reports(reports_dir: Path) -> List[Path]:
     return sorted(reports_dir.glob("contract-*.json"))
 
 
+def _ensure_utf8_console() -> None:
+    """Windows 控制台/CI 默认 cp1252 时，中文报告会因编码失败中断。
+
+    这里只调整输出流编码，不改变报告内容；已重定向的流（管道/文件）同样
+    显式设为 UTF-8，保证 CLI 在 GitHub Actions 等非交互环境退出码稳定。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
+
+
 def main(argv: List[str] | None = None) -> int:
+    _ensure_utf8_console()
     ap = argparse.ArgumentParser(description="体检证据 Schema 自查")
     ap.add_argument("--reports", default=str(ROOT / "scripts" / "contract-reports"),
                     help="契约体检报告目录（默认 scripts\\contract-reports）")
