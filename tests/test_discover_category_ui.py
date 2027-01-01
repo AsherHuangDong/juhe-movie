@@ -125,6 +125,39 @@ class DiscoverCategoryTest(unittest.TestCase):
             page.btn_jump.click()
             reload.assert_called_once_with(4)
 
+    def test_jump_spinbox_only_reacts_to_enter_not_focus_out(self) -> None:
+        """点「下一页」时焦点离开页码框，不能拿旧页码把刚翻过去的页跳回来。"""
+        catalog = _FakeCatalog({
+            "all": [Source("a", "全部", "https://a.test", category="drama")],
+        }, searchable={"all": True})
+        page = _page(catalog)
+        page.category = "all"
+        page.pages = 5
+        page.page = 3
+        page._set_pager_enabled(True)
+        page.page_jump.setValue(1)
+        with patch.object(page, "reload") as reload:
+            page.page_jump.editingFinished.emit()
+            reload.assert_not_called()
+            page.page_jump.lineEdit().returnPressed.emit()
+            reload.assert_called_once_with(1)
+
+    def test_pager_spinbox_value_follows_clicked_page(self) -> None:
+        catalog = _FakeCatalog({
+            "all": [Source("a", "全部", "https://a.test", category="drama")],
+        }, searchable={"all": True})
+        page = _page(catalog)
+        page.category = "all"
+        page.pages = 5
+        page.page = 1
+        page._set_pager_enabled(True)
+        pending = []
+        with patch("juhe.ui.pages.run_async",
+                   side_effect=lambda work, ok, bad: pending.append((work, ok, bad))):
+            page.btn_next.click()
+        self.assertEqual(2, page.page)
+        self.assertEqual(2, page.page_jump.value())
+
     def test_category_switch_keeps_known_total_pages(self) -> None:
         catalog = _FakeCatalog({
             "all": [Source("a", "全部", "https://a.test", category="drama")],

@@ -344,7 +344,7 @@ class DiscoverPage(QWidget):
         self.page_jump.setAlignment(Qt.AlignCenter)
         self.page_jump.setToolTip("输入页码后按回车，或点「跳转」")
         self.btn_jump = ghost("跳转")
-        self.page_jump.editingFinished.connect(self._jump_to_page)
+        self.page_jump.lineEdit().returnPressed.connect(self._jump_to_page)
         self.btn_jump.clicked.connect(self._jump_to_page)
         pager.addStretch(1)
         pager.addWidget(self.btn_first)
@@ -499,13 +499,13 @@ class DiscoverPage(QWidget):
         self.btn_next.setEnabled(enabled and page < pages)
         self.btn_last.setEnabled(enabled and page < pages)
         self.page_jump.setMaximum(pages)
-        if not self.page_jump.hasFocus():
-            self.page_jump.setValue(page)
+        self.page_jump.setValue(page)
         self.page_jump.setEnabled(enabled and pages > 1)
         self.btn_jump.setEnabled(enabled and pages > 1)
 
     def _goto_page(self, target: int) -> None:
         target = max(1, min(int(target or 1), max(1, self.pages)))
+        self.page_jump.setValue(target)
         if target != self.page:
             self.reload(target)
 
