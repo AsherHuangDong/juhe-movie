@@ -5,7 +5,8 @@ from __future__ import annotations
 from typing import Optional
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import (QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap)
+from PySide6.QtGui import (QColor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath,
+                           QPen, QPixmap, QTextLayout)
 from PySide6.QtWidgets import (QAbstractButton, QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QProgressBar, QPushButton, QSizePolicy, QToolButton, QVBoxLayout,
                                QWidget)
@@ -140,6 +141,39 @@ class CoverLabel(QWidget):
         p.end()
 
 
+def fit_two_lines(text: str, font: QFont, width: int) -> str:
+    """把标题压到最多两行：第二行超宽时在行尾省略。
+
+    QLabel 的 wordWrap 会继续排第三行，而卡片高度固定两行，最后一行
+    只露出半截字符，看起来像一串多余的点。这里用 QTextLayout 按真实
+    字体宽度先断行，再把第二行剩余的全文交给 elidedText，保证只出现
+    两行、且省略号落在第二行行尾。
+    """
+    text = " ".join(str(text or "").split())
+    width = max(1, int(width or 1))
+    if not text:
+        return ""
+    fm = QFontMetrics(font)
+    layout = QTextLayout(text, font)
+    layout.beginLayout()
+    spans: list[tuple[int, int]] = []
+    while len(spans) < 2:
+        line = layout.createLine()
+        if not line.isValid():
+            break
+        line.setLineWidth(width)
+        spans.append((line.textStart(), line.textLength()))
+    layout.endLayout()
+    if not spans:
+        return fm.elidedText(text, Qt.ElideRight, width)
+    first = text[spans[0][0]:spans[0][0] + spans[0][1]].strip()
+    if len(spans) == 1:
+        return first
+    rest = text[spans[1][0]:].strip()
+    second = fm.elidedText(rest, Qt.ElideRight, width) if rest else ""
+    return f"{first}\n{second}" if second else first
+
+
 class PosterCard(QAbstractButton):
     """作品卡：整卡一个 Button。
 
@@ -200,21 +234,26 @@ class PosterCard(QAbstractButton):
             badge.setAttribute(Qt.WA_TransparentForMouseEvents, True)
             badge.raise_()
 
-        title = QLabel(item.title or "未命名")
+        title = QLabel()
         self.title_label = title
-        title.setWordWrap(True)
+        title.setTextFormat(Qt.PlainText)
+        title.setWordWrap(False)
         title.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         title.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-        fm = title.fontMetrics()
-        # 标题最多占两行；不预先 elide，避免出现“重生后我在长安开了…”这种半截标题。
-        title.setFixedHeight(fm.lineSpacing() * 2 + 4)
         title.setStyleSheet(f"color:{C['text']}; font-size:12px; font-weight:600;")
+        title.ensurePolished()
+        fm = title.fontMetrics()
+        # 标题最多两行，第二行超宽时在行尾省略；不能再让 QLabel 把
+        # 第三行排到固定高度之外，露出半截字。
+        title.setFixedHeight(fm.lineSpacing() * 2 + 4)
+        title.setText(fit_two_lines(item.title or "未命名", title.font(), card_w - 22))
         title.setProperty("copyText", item.title or "未命名")
         title.setToolTip(item.title or "")
         lay.addWidget(title)
 
         sub = QLabel(item.sub or item.source_name or "")
         self.sub_label = sub
+        sub.setTextFormat(Qt.PlainText)
         sub.setStyleSheet(f"color:{C['text_mute']}; font-size:11px;")
         sub.setProperty("copyText", item.sub or item.source_name or "")
         fm2 = sub.fontMetrics()

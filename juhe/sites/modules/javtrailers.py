@@ -36,6 +36,7 @@ _DATE_RE = re.compile(r"\s+\d{1,2}\s+[A-Z][a-z]{2}\s+\d{4}\s*$")
 _CODE_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z0-9]{2,12})[-_ ](\d{2,6})(?![0-9])")
 _M3U8_RE = re.compile(r'https?://[^\s"\'<>\\]+?\.m3u8[^\s"\'<>\\]*', re.I)
 _PT_RE = re.compile(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?")
+NO_PREVIEW_ERROR = "javtrailers 详情页没有公开 free preview 列表"
 
 
 def _clean(value: str) -> str:
@@ -289,7 +290,7 @@ class JavTrailersAdapter(Adapter):
         """返回清晰度行和最终落地的子列表；子列表才是缓存键。"""
         urls = _hls_urls(page)
         if not urls:
-            raise RuntimeError("javtrailers 详情页没有公开 free preview 列表")
+            raise RuntimeError(NO_PREVIEW_ERROR)
         master = urls[0]
         text = self._get(master, referer=ORIGIN + "/", playlist=True)
         playlist = parse_playlist(text, master)
@@ -326,24 +327,41 @@ class JavTrailersAdapter(Adapter):
         cover = _poster_cover(page)
         desc = _meta(page, "og:description") or _meta(page, "description")
         work_ms = _work_duration(page)
-        rows, child = self._hls(page)
-        preview_ms = self._preview_duration_ms(child)
+        try:
+            rows, child = self._hls(page)
+        except RuntimeError as exc:
+            # 站点有些作品（VR/8K 常见）没有公开 free preview。详情页本身
+            # 仍然有效，不能把这种情况抛成“加载失败”；返回一个明确标记
+            # 暂无预告的 preview-only 详情，界面据此展示说明而不是错误。
+            if NO_PREVIEW_ERROR not in str(exc):
+                raise
+            rows, child = [], ""
+        preview_ms = self._preview_duration_ms(child) if child else 0
         meta = "预告"
         if work_ms:
             meta += f" · 正片 {_clock(work_ms)}"
-        if preview_ms:
-            meta += f" · 预告 {_clock(preview_ms)}"
-        asset = PreviewAsset(
-            title=title, url=page_url, source_id=self.source.id,
-            source_name=self.source.name, kind=self.kind, cover=cover,
-            duration_ms=preview_ms, desc=desc, product_code=code,
-            note=f"javtrailers free preview · {rows[0].get('name') or '线路'}",
-        )
+        asset = None
+        previews = []
+        if child and rows:
+            if preview_ms:
+                meta += f" · 预告 {_clock(preview_ms)}"
+            asset = PreviewAsset(
+                title=title, url=page_url, source_id=self.source.id,
+                source_name=self.source.name, kind=self.kind, cover=cover,
+                duration_ms=preview_ms, desc=desc, product_code=code,
+                note=f"javtrailers free preview · {rows[0].get('name') or '线路'}",
+            )
+            previews = [asset]
+            note = asset.note
+        else:
+            meta += " · 暂无公开预告"
+            note = "该作品没有公开 free preview"
         return TitleDetail(
             title=title, cover=cover, desc=desc, meta=meta,
             source_id=self.source.id, source_name=self.source.name, kind=self.kind,
-            url=page_url, page_url=page_url, seasons=[], note=asset.note,
-            asset_role="preview", product_code=code, previews=[asset], preview_only=True,
+            url=page_url, page_url=page_url, seasons=[], note=note,
+            asset_role="preview", product_code=code, previews=previews,
+            preview_only=True,
         )
 
     def resolve(self, episode: Episode, line: int = 0, quality: str = "") -> PlaySpec:

@@ -77,6 +77,25 @@ class PosterCardAccessibilityTest(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(self.hits, ["测试剧名"])
 
+    def test_long_title_stays_two_lines_and_elides_the_second(self) -> None:
+        title = "DLDSS-608 " + "very long title " * 20
+        item = CatalogItem(title=title, url="https://example.com/d/2", sub="仅预告",
+                           source_id="test", source_name="测试源")
+        card = PosterCard(item)
+        card.show()
+        self.app.processEvents()
+        try:
+            lines = card.title_label.text().splitlines()
+            self.assertEqual(2, len(lines), lines)
+            self.assertTrue(lines[1].endswith("…"), lines)
+            self.assertEqual(title, card.title_label.toolTip())
+            self.assertLessEqual(card.title_label.height(),
+                                 card.title_label.fontMetrics().lineSpacing() * 2 + 4)
+        finally:
+            card.close()
+            card.deleteLater()
+            self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

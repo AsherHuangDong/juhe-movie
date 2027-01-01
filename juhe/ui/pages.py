@@ -1118,6 +1118,12 @@ class DetailPage(QWidget):
                 if not d.all_episodes:
                     if getattr(d, "asset_role", "") == "preview" and preview_detail is None:
                         preview_detail = d
+                    if getattr(d, "asset_role", "") == "preview" and not d.previews:
+                        # 卡片来自预告目录，可能只是“有预告条目”，站点详情
+                        # 并没有公开 free preview；清掉封面卡带进来的占位
+                        # 资产，避免详情页出现可点但必然解析失败的预告按钮。
+                        previews = [a for a in previews
+                                    if not (a.source_id == sid and a.url == link)]
                     continue
                 if not d.source_id:
                     d.source_id = sid
@@ -1343,16 +1349,19 @@ class DetailPage(QWidget):
         preview_only = bool(detail.asset_role == "preview" or not detail.all_episodes)
         if preview_only:
             asset = self.previews[0] if self.previews else None
-            text = "▶  播放预告"
-            if asset and asset.duration_ms:
-                text = f"▶  播放预告 {_clock_ms(asset.duration_ms)}"
-            self.btn_play = primary(text)
-            self.btn_play.setFixedHeight(36)
-            self.btn_play.setToolTip("播放当前片源提供的预告/视频简介；不会写正片进度")
-            if asset is not None:
-                self.btn_play.clicked.connect(lambda: self._play_preview_asset(asset))
-            else:
+            if asset is None:
+                self.btn_play = primary("暂无公开预告")
+                self.btn_play.setFixedHeight(36)
                 self.btn_play.setEnabled(False)
+                self.btn_play.setToolTip("站点详情页没有公开 free preview；可以返回换一部")
+            else:
+                text = "▶  播放预告"
+                if asset.duration_ms:
+                    text = f"▶  播放预告 {_clock_ms(asset.duration_ms)}"
+                self.btn_play = primary(text)
+                self.btn_play.setFixedHeight(36)
+                self.btn_play.setToolTip("播放当前片源提供的预告/视频简介；不会写正片进度")
+                self.btn_play.clicked.connect(lambda: self._play_preview_asset(asset))
             acts.addWidget(self.btn_play)
             self.btn_sel_all = ghost("全选")
             self.btn_sel_none = ghost("清空")
@@ -1370,6 +1379,11 @@ class DetailPage(QWidget):
             acts.addWidget(self.sel_label)
             acts.addStretch(1)
             right.addLayout(acts)
+            if asset is None:
+                warn = QLabel("该作品没有公开预告，可返回换一部。")
+                warn.setStyleSheet(f"color:{C['text_dim']}; font-size:12px;")
+                warn.setWordWrap(True)
+                right.addWidget(warn)
         else:
             self.btn_play = primary("▶  播放")
             self.btn_play.setFixedHeight(36)
@@ -1431,7 +1445,10 @@ class DetailPage(QWidget):
         if preview_only:
             eps_head = SectionHeader("预告/视频简介", "当前片源只提供附属资产，不占集号")
             self.body_lay.addWidget(eps_head)
-            note = QLabel("当前片源只有预告，暂无正片全集。可在搜索结果里换一个带正片的片源。")
+            text = ("当前片源只有预告，暂无正片全集。可在搜索结果里换一个带正片的片源。"
+                    if self.previews else
+                    "该作品没有公开预告，暂无正片全集；可以返回换一部。")
+            note = QLabel(text)
             note.setWordWrap(True)
             note.setStyleSheet(f"color:{C['text_dim']}; font-size:12px;")
             self.body_lay.addWidget(note)

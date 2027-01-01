@@ -114,6 +114,23 @@ class PreviewDetailUITest(unittest.TestCase):
         self.assertIn("暂无正片", labels)
         self.assertTrue(any("当前片源只有预告" in x for x in labels))
 
+    def test_preview_only_without_public_preview_shows_notice_not_error(self) -> None:
+        detail = TitleDetail(
+            title="GOJI-124 暂无公开预告", cover="", desc="简介",
+            meta="预告 · 正片 3:58:00 · 暂无公开预告",
+            source_id="javtrailers-com", source_name="预告源", kind="javtrailers",
+            url="https://j.test/goji00124", page_url="https://j.test/goji00124",
+            seasons=[], asset_role="preview", product_code="GOJI-124",
+            previews=[], preview_only=True, note="该作品没有公开 free preview",
+        )
+        self.page.show_detail(detail, "javtrailers-com", previews=[])
+        self.page._render(detail, aggregate=False)
+        self.assertEqual("暂无公开预告", self.page.btn_play.text())
+        self.assertFalse(self.page.btn_play.isEnabled())
+        labels = [x.text() for x in self.page.findChildren(type(self.page.sel_label))]
+        self.assertTrue(any("没有公开预告" in x for x in labels), labels)
+        self.assertFalse(any("加载失败" in x for x in labels), labels)
+
 
 if __name__ == "__main__":
     unittest.main()

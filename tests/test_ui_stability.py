@@ -139,8 +139,10 @@ class R8UiRegressionTest(unittest.TestCase):
         card = PosterCard(CatalogItem(
             title=long_title, url="https://example.invalid/work/1", sub="30 集",
             source_id="fake-a", source_name="示例片源 A", kind="fake"))
-        self.assertTrue(card.title_label.wordWrap())
-        self.assertEqual(card.title_label.text(), long_title)
+        self.assertFalse(card.title_label.wordWrap())
+        lines = card.title_label.text().splitlines()
+        self.assertEqual(2, len(lines), lines)
+        self.assertEqual(card.title_label.toolTip(), long_title)
         self.assertGreaterEqual(card.title_label.height(),
                                 card.title_label.fontMetrics().lineSpacing() * 2)
         self.assertLessEqual(card.cover._placeholder_px, 16)

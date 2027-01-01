@@ -12,8 +12,9 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from juhe.content import ContentStore, product_code
-from juhe.domain import PreviewAsset, TitleDetail
-from juhe.sites.modules.javtrailers import (_last_page, _parse_cards, _page_title,
+from juhe.domain import PreviewAsset, Source, TitleDetail
+from juhe.sites.modules.javtrailers import (JavTrailersAdapter, _last_page,
+                                           _parse_cards, _page_title,
                                            _work_duration)
 
 
@@ -34,6 +35,12 @@ HTML = """
 </a>
 <a href="/video/no-code">No code here</a>
 </body></html>
+"""
+
+DETAIL_WITHOUT_PREVIEW = """
+<html><head><title>GOJI-124 No public preview Jav Streaming Online - JavTrailers.com</title>
+<meta property="og:image" content="https://cdn.test/goji124.jpg" /></head>
+<body><div>GOJI-124 No public preview</div></body></html>
 """
 
 
@@ -60,6 +67,19 @@ class PreviewAdapterTest(unittest.TestCase):
                 '<span>»</span></a>')
         self.assertEqual(22241, _last_page(page, 1))
         self.assertEqual(3, _last_page("<html>no pagination</html>", 3))
+
+    def test_detail_without_public_preview_is_not_a_load_failure(self) -> None:
+        source = Source("javtrailers-com", "javtrailers", "https://javtrailers.com",
+                        kind="javtrailers", category="other")
+        adapter = JavTrailersAdapter(source)
+        adapter._get = lambda url, referer="", playlist=False: DETAIL_WITHOUT_PREVIEW
+        detail = adapter.detail("https://javtrailers.com/video/goji00124")
+        self.assertEqual("preview", detail.asset_role)
+        self.assertTrue(detail.preview_only)
+        self.assertEqual([], detail.previews)
+        self.assertEqual("GOJI-124", detail.product_code)
+        self.assertIn("暂无公开预告", detail.meta)
+        self.assertIn("没有公开 free preview", detail.note)
 
     def test_preview_asset_is_persisted_without_creating_second_work(self) -> None:
         db = os.path.join(tempfile.mkdtemp(prefix="juhe-preview-"), "content.db")
