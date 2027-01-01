@@ -11,11 +11,12 @@ from collections import OrderedDict
 from typing import Dict, List, Optional, Tuple
 
 from .categories import ALL, normalize_category
-from .config import Settings
+from .config import TRANSLATION_FILE, Settings
 from .content import ContentStore, normalize_title, product_code, product_code_aliases
 from .domain import (CatalogItem, CatalogPage, Episode, PlaySpec, PreviewAsset, Section, Source,
                      TitleDetail)
 from .sites import adapter_for
+from .translate import GoogleTranslator, needs_translation
 
 
 def _episode_count(item: CatalogItem) -> int:
@@ -430,7 +431,12 @@ class _WorkStream:
             return self.cache[page_no]
         while len(self.cache) < page_no and not self._finished:
             nxt = len(self.cache) + 1
-            self.cache[nxt] = self._build_page(nxt)
+            page = self._build_page(nxt)
+            translate = getattr(self.service, "translate_cards", None)
+            if translate is not None:
+                cards = [item for sec in page.sections for item in sec.items]
+                translate(cards)
+            self.cache[nxt] = page
         return self.cache.get(page_no) or CatalogPage(
             sections=[], pages=max(1, len(self.cache)), page=page_no,
             note="没有更多作品", aggregated=True, source_total=len(self.sources),
@@ -440,9 +446,12 @@ class _WorkStream:
 class CatalogService:
     """片源适配器缓存在这里；片源增删后调用 refresh() 重建。"""
 
-    def __init__(self, settings: Settings, content: Optional[ContentStore] = None) -> None:
+    def __init__(self, settings: Settings, content: Optional[ContentStore] = None,
+                 translator: Optional[GoogleTranslator] = None) -> None:
         self._settings = settings
         self.content = content
+        self.translator = translator if translator is not None else GoogleTranslator(
+            TRANSLATION_FILE)
         self._lock = threading.RLock()
         self._agg_lock = threading.RLock()
         self._sources: List[Source] = []
@@ -636,6 +645,53 @@ class CatalogService:
         with self._agg_lock:
             self._streams.clear()
 
+    # ---- 中文展示 ----
+    def translate_cards(self, cards: List[CatalogItem]) -> None:
+        """给跨语言作品的卡片补中文标题；失败就保留原文，不阻断列表。"""
+        translator = getattr(self, "translator", None)
+        if translator is None or not cards:
+            return
+        texts = [c.title for c in cards if needs_translation(c.title)]
+        for card in cards:
+            for asset in list(getattr(card, "previews", []) or []):
+                if needs_translation(getattr(asset, "title", "")):
+                    texts.append(asset.title)
+        if not texts:
+            return
+        try:
+            got = translator.translate_many(texts)
+        except Exception:  # noqa: BLE001
+            return
+        if not got:
+            return
+        for card in cards:
+            title_key = " ".join(str(card.title or "").split())
+            card.title_zh = got.get(title_key, "") or ""
+            for asset in list(getattr(card, "previews", []) or []):
+                asset_key = " ".join(str(asset.title or "").split())
+                asset.title_zh = got.get(asset_key, "") or ""
+
+    def _translate_detail(self, detail: TitleDetail) -> None:
+        translator = getattr(self, "translator", None)
+        if translator is None or detail is None:
+            return
+        texts = [detail.title, detail.desc]
+        texts.extend(list(detail.tags[:10] or []))
+        for asset in list(getattr(detail, "previews", []) or []):
+            texts.append(asset.title)
+        try:
+            got = translator.translate_many(texts)
+        except Exception:  # noqa: BLE001
+            return
+        if not got:
+            return
+        detail.title_zh = got.get(" ".join(str(detail.title or "").split()), "") or ""
+        detail.desc_zh = got.get(" ".join(str(detail.desc or "").split()), "") or ""
+        detail.tags_zh = [got.get(" ".join(str(t or "").split()), "") or t
+                          for t in detail.tags]
+        for asset in list(getattr(detail, "previews", []) or []):
+            asset.title_zh = got.get(" ".join(str(asset.title or "").split()), "") or ""
+
     def _fan_out(self, fn) -> List[Tuple[Source, CatalogPage, str]]:
         sources = self.active()
         out: List[Tuple[Source, CatalogPage, str]] = []
@@ -671,7 +727,9 @@ class CatalogService:
         return ad
 
     def detail(self, source_id: str, url: str) -> TitleDetail:
-        return self._adapter(source_id).detail(url)
+        detail = self._adapter(source_id).detail(url)
+        self._translate_detail(detail)
+        return detail
 
     def resolve(self, source_id: str, episode: Episode, line: int = 0, quality: str = "") -> PlaySpec:
         # 同一片源串行解析：下一集预解析和用户手动切集可能同时发生，

@@ -1247,12 +1247,14 @@ class PlayerPage(QWidget):
                 title=detail.title, url=detail.url or detail.page_url, cover=detail.cover,
                 sub=f"{len(detail.all_episodes)} 集", source_id=source_id,
                 source_name=detail.source_name or source_id, kind=detail.kind,
-                extra={"episode_count": str(len(detail.all_episodes))})]
+                extra={"episode_count": str(len(detail.all_episodes))},
+                title_zh=getattr(detail, "title_zh", ""))]
         link = detail.url or detail.page_url
         self.setProperty("copyLink", link)
         self.title.setProperty("copyLink", link)
         if self._preview_mode:
-            parent_title = str(getattr(self._preview_parent, "title", "") or detail.title)
+            parent_title = str(getattr(self._preview_parent, "display_title", "")
+                               or getattr(self._preview_parent, "title", "") or detail.title)
             self.title.setText(f"{parent_title} · 预告")
             origin = detail.source_name or detail.source_id or "预告源"
             self.subtitle.setText(f"预告 · 来自 {origin}")
@@ -1265,7 +1267,7 @@ class PlayerPage(QWidget):
             self.rail.hide()
             self.controls.btn_list.hide()
         else:
-            self.title.setText(detail.title)
+            self.title.setText(getattr(detail, "display_title", "") or detail.title)
             self.subtitle.setText("")
             self.badge.setText(detail.source_name)
             self.badge.setStyleSheet(
@@ -1287,6 +1289,7 @@ class PlayerPage(QWidget):
             source_id=source_id or detail.source_id or self.source_id,
             source_name=detail.source_name or source_id or self.source_id,
             kind=detail.kind, extra={"episode_count": str(count)},
+            title_zh=getattr(detail, "title_zh", ""),
         )
 
     def _merge_source_items(self, rows: List[CatalogItem]) -> None:

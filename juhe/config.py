@@ -29,6 +29,7 @@ CONTENT_FILE = os.path.join(DATA_DIR, "juhe_content.db")
 HEALTH_FILE = os.path.join(DATA_DIR, "juhe_source_health.json")
 LIBRARY_HEALTH_FILE = os.path.join(DATA_DIR, "juhe_library_health.json")
 PLAYBACK_FILE = os.path.join(DATA_DIR, "juhe_playback.json")
+TRANSLATION_FILE = os.path.join(DATA_DIR, "juhe_translations.json")
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "out": os.path.join(DATA_DIR, "downloads"),

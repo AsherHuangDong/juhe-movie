@@ -39,6 +39,7 @@ class PreviewAsset:
     text_only: bool = False
     note: str = ""
     asset_role: str = "preview"
+    title_zh: str = ""
 
 
 @dataclass
@@ -61,6 +62,12 @@ class CatalogItem:
     product_code: str = ""
     previews: List[PreviewAsset] = field(default_factory=list)
     preview_only: bool = False
+    # 原文保持不变（搜索、去重、复制链接都用原文）；界面优先显示中文译文。
+    title_zh: str = ""
+
+    @property
+    def display_title(self) -> str:
+        return self.title_zh or self.title
 
     @property
     def source_count(self) -> int:
@@ -141,6 +148,22 @@ class TitleDetail:
     product_code: str = ""
     previews: List[PreviewAsset] = field(default_factory=list)
     preview_only: bool = False
+    # 标题/简介/标签保留原文，界面优先显示中文译文；原文用于换源匹配与复制。
+    title_zh: str = ""
+    desc_zh: str = ""
+    tags_zh: List[str] = field(default_factory=list)
+
+    @property
+    def display_title(self) -> str:
+        return self.title_zh or self.title
+
+    @property
+    def display_desc(self) -> str:
+        return self.desc_zh or self.desc
+
+    @property
+    def display_tags(self) -> List[str]:
+        return self.tags_zh or self.tags
 
     @property
     def all_episodes(self) -> List[Episode]:

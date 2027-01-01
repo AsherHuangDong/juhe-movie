@@ -13,6 +13,7 @@ juhe_content.db-*
 juhe_source_health.json
 juhe_library_health.json
 juhe_playback.json
+juhe_translations.json
 juhe_diagnostics.json
 jy_state.json
 *.log

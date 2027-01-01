@@ -97,5 +97,24 @@ class PosterCardAccessibilityTest(unittest.TestCase):
             self.app.processEvents()
 
 
+    def test_translated_title_is_displayed_and_original_is_in_tooltip(self) -> None:
+        item = CatalogItem(
+            title="DLDSS-608 A home / visit with unprotected",
+            title_zh="DLDSS-608 未经保护的家庭访问",
+            url="https://example.com/d/3", sub="仅预告",
+            source_id="test", source_name="测试源")
+        card = PosterCard(item)
+        card.show()
+        self.app.processEvents()
+        try:
+            self.assertIn("未经保护", card.title_label.text())
+            self.assertIn("原文：DLDSS-608 A home", card.title_label.toolTip())
+            self.assertEqual(item.title, card.title_label.property("copyText"))
+        finally:
+            card.close()
+            card.deleteLater()
+            self.app.processEvents()
+
+
 if __name__ == "__main__":
     unittest.main()

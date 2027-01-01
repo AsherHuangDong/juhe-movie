@@ -246,9 +246,12 @@ class PosterCard(QAbstractButton):
         # 标题最多两行，第二行超宽时在行尾省略；不能再让 QLabel 把
         # 第三行排到固定高度之外，露出半截字。
         title.setFixedHeight(fm.lineSpacing() * 2 + 4)
-        title.setText(fit_two_lines(item.title or "未命名", title.font(), card_w - 22))
-        title.setProperty("copyText", item.title or "未命名")
-        title.setToolTip(item.title or "")
+        display_title = getattr(item, "display_title", "") or item.title or "未命名"
+        original_title = item.title or "未命名"
+        title.setText(fit_two_lines(display_title, title.font(), card_w - 22))
+        title.setProperty("copyText", original_title)
+        title.setToolTip(original_title if display_title == original_title
+                         else f"{display_title}\n原文：{original_title}")
         lay.addWidget(title)
 
         sub = QLabel(item.sub or item.source_name or "")

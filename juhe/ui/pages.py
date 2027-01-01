@@ -1282,15 +1282,17 @@ class DetailPage(QWidget):
             except Exception:  # noqa: BLE001
                 pass
         self.setProperty("copyLink", detail.url or self.url)
-        self.crumb.setText(detail.title)
-        self.crumb.setToolTip(detail.title)
+        shown_title = getattr(detail, "display_title", "") or detail.title
+        title_tip = detail.title if shown_title == detail.title else f"{shown_title}\n原文：{detail.title}"
+        self.crumb.setText(shown_title)
+        self.crumb.setToolTip(title_tip)
 
         info = QHBoxLayout()
         info.setSpacing(18)
 
         poster_url, poster_sid = self._poster_source(detail)
         poster = CoverLabel(210, 286, 10)
-        poster.set_text(detail.title)
+        poster.set_text(shown_title)
         poster.load(poster_url, lambda u, _sid=poster_sid: self.catalog.cover_bytes(_sid, u))
         self.poster = poster
         self._poster_url = poster_url
@@ -1299,13 +1301,13 @@ class DetailPage(QWidget):
 
         right = QVBoxLayout()
         right.setSpacing(8)
-        title = QLabel(detail.title)
+        title = QLabel(shown_title)
         title.setStyleSheet("font-size:22px; font-weight:700;")
         title.setWordWrap(True)
         # 与面包屑同理：标题可换行，但不得用 sizeHint 把页面撑宽。
         title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Minimum)
         title.setMinimumWidth(0)
-        title.setToolTip(detail.title)
+        title.setToolTip(title_tip)
         title.setProperty("copyLink", detail.url or self.url)
         title_row = QHBoxLayout()
         title_row.setSpacing(8)
@@ -1332,10 +1334,10 @@ class DetailPage(QWidget):
                 note.setStyleSheet(f"color:{C['accent_hi']}; font-size:12px;")
                 right.addWidget(note)
 
-        if detail.tags:
+        if detail.display_tags:
             tag_row = QHBoxLayout()
             tag_row.setSpacing(6)
-            for t in detail.tags[:10]:
+            for t in detail.display_tags[:10]:
                 tag = QLabel(f"#{t}")
                 tag.setStyleSheet(f"color:{C['accent_hi']}; font-size:11px;")
                 tag_row.addWidget(tag)
@@ -1429,10 +1431,13 @@ class DetailPage(QWidget):
             acts.addStretch(1)
             right.addLayout(acts)
 
-        desc = QLabel(detail.desc or "暂无简介")
+        desc_text = getattr(detail, "display_desc", "") or "暂无简介"
+        desc = QLabel(desc_text)
         desc.setWordWrap(True)
         desc.setTextInteractionFlags(Qt.TextSelectableByMouse)
         desc.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+        if detail.desc_zh and detail.desc_zh != detail.desc:
+            desc.setToolTip(f"原文：{detail.desc}")
         desc.setStyleSheet(f"color:{C['text_dim']}; font-size:12px; line-height:160%;")
         right.addWidget(desc)
         right.addStretch(1)
@@ -1555,6 +1560,7 @@ class DetailPage(QWidget):
             title=detail.title, url=detail.url or detail.page_url, cover=detail.cover,
             sub=sub, source_id=detail.source_id, source_name=detail.source_name,
             kind=detail.kind, extra={"episode_count": str(count)},
+            title_zh=getattr(detail, "title_zh", ""),
         )
 
     def _merge_variants(self, extra: List[CatalogItem]) -> List[CatalogItem]:
@@ -1597,6 +1603,7 @@ class DetailPage(QWidget):
                 title=d.title, url=d.url or d.page_url, cover=d.cover,
                 sub=f"{count} 集", source_id=sid, source_name=d.source_name or sid,
                 kind=d.kind, extra={"episode_count": str(count)},
+                title_zh=getattr(d, "title_zh", ""),
             )
         items = list(rows.values())
         items.sort(key=lambda it: (-int(it.extra.get("episode_count") or 0),

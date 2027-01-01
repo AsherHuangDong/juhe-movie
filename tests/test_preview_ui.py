@@ -132,5 +132,24 @@ class PreviewDetailUITest(unittest.TestCase):
         self.assertFalse(any("加载失败" in x for x in labels), labels)
 
 
+    def test_translated_detail_shows_chinese_title_desc_and_tags(self) -> None:
+        detail = TitleDetail(
+            title="English title", title_zh="中文标题",
+            desc="English description", desc_zh="中文简介",
+            tags=["English tag"], tags_zh=["中文标签"],
+            source_id="javtrailers-com", source_name="预告源", kind="javtrailers",
+            url="https://j.test/english", page_url="https://j.test/english",
+            seasons=[], asset_role="preview", product_code="TEST-001",
+            preview_only=True, previews=[])
+        self.page.show_detail(detail, "javtrailers-com", previews=[])
+        self.page._render(detail, aggregate=False)
+        self.assertEqual("中文标题", self.page.crumb.text())
+        self.assertIn("原文：English title", self.page.crumb.toolTip())
+        labels = [x.text() for x in self.page.findChildren(type(self.page.sel_label))]
+        self.assertIn("中文标题", labels)
+        self.assertIn("中文简介", labels)
+        self.assertTrue(any("中文标签" in x for x in labels), labels)
+
+
 if __name__ == "__main__":
     unittest.main()

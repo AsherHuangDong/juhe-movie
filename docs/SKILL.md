@@ -55,6 +55,7 @@ spec = c.resolve("youzi", detail.seasons[0].episodes[0])  # m3u8/mp4 直链
 - 聚合页每页 24 部；站点每页条数可能不同（missav 搜索每页 12 条），页脚按 `ceil(各源站点页数 × 首页条数 / 24)` 估算聚合总页数，不能把站点 400 页直接显示成 400 个聚合页。前一页出现过的作品不会在下一页重复；真实数量仍以每页渲染出的卡片为准。预告源作为单源首页推荐流时同样按这个折算，`javtrailers` 首页显示 `其他 · 第 1 / 21315 页`，不是 22,241 页。
 - 发现页作品区高度必须按列数显式计算（`_fit_work_flow()`，卡片高约 245），不能依赖 `FlowLayout.heightForWidth` 在真实卡片 `sizeHint` 下的返回值，否则只会渲染第一行。
 - 作品卡 `PosterCard` 必须是 `QAbstractButton`：`setText`/`setAccessibleName` 用作品名，AX 角色才是带名称的 Button；封面、标题、副标题全部 `WA_TransparentForMouseEvents`，整卡任意位置单击都发 `activated`。不要退回 `QFrame + QLabel`，否则 QLabel 会抢走点击、AX 里也不是 Button。Tab 聚焦后 Enter 由 `keyPressEvent` 显式触发 `click()`。
+- 跨语言内容默认走 Android/OverTranslate 同款 Google 标准免密钥通道（`translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=zh-CN`）：卡片标题显示 `CatalogItem.display_title`，详情/播放页标题、简介、标签显示 `TitleDetail.display_title/display_desc/display_tags`。译文只写 `title_zh/desc_zh/tags_zh`，原文 `title/desc/tags` 保持不变，搜索、去重、换源匹配和复制链接仍用原文；tooltip 给译文 + 原文。翻译失败或限流只回退原文，不把网络错误显示成详情加载失败。`juhe/translate.py` 批量按行翻译，缓存落 `juhe_translations.json`（运行时文件，已 gitignore），不为每张卡单独发请求；「其他」首页 24 条标题通常 2 个请求完成，第二次起走缓存。
 
 ## 预告 / 视频简介（附属资产）
 
