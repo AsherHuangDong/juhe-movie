@@ -442,7 +442,7 @@ class JavTrailersAdapter(Adapter):
                 title=title, url=page_url, source_id=self.source.id,
                 source_name=self.source.name, kind=self.kind, cover=cover,
                 duration_ms=preview_ms, desc=desc, product_code=code,
-                note=(f"javtrailers 官方预告 · {rows[0].get('name') or '线路'}"
+                note=("javtrailers 官方预告"
                       if media_kind == "direct" else
                       f"javtrailers free preview · {rows[0].get('name') or '线路'}"),
             )
