@@ -88,12 +88,16 @@ QSpinBox {{ background: {C['panel']}; border: 1px solid {C['line']}; border-radi
 QSpinBox::up-button, QSpinBox::down-button {{ width: 0; border: none; }}
 
 QScrollArea {{ border: none; background: transparent; }}
-QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
-QScrollBar::handle:vertical {{ background: #333c4d; border-radius: 4px; min-height: 30px; }}
-QScrollBar::handle:vertical:hover {{ background: {C['accent']}; }}
+/* 槽深、滑块浅；add-page/sub-page 必须显式上色，否则 Qt 会用 palette 的白色填槽。 */
+QScrollBar:vertical {{ background: #333c4d; width: 10px; margin: 2px; border-radius: 5px; }}
+QScrollBar::handle:vertical {{ background: {C['text']}; border-radius: 4px; min-height: 30px; }}
+QScrollBar::handle:vertical:hover {{ background: {C['accent_hi']}; }}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: #333c4d; }}
 QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
-QScrollBar:horizontal {{ background: transparent; height: 10px; }}
-QScrollBar::handle:horizontal {{ background: #333c4d; border-radius: 4px; min-width: 30px; }}
+QScrollBar:horizontal {{ background: #333c4d; height: 10px; margin: 2px; border-radius: 5px; }}
+QScrollBar::handle:horizontal {{ background: {C['text']}; border-radius: 4px; min-width: 30px; }}
+QScrollBar::handle:horizontal:hover {{ background: {C['accent_hi']}; }}
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{ background: #333c4d; }}
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; }}
 
 QTableWidget {{ background: {C['panel']}; border: 1px solid {C['line']}; border-radius: 10px;

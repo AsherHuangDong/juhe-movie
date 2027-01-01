@@ -21,6 +21,18 @@ from juhe import applog
 from juhe.domain import CatalogItem, PlaySpec
 from juhe.downloads import DownloadManager
 from juhe.errors import humanize_error
+from juhe.ui.theme import C, QSS
+
+
+class ThemeScrollbarTest(unittest.TestCase):
+    def test_scrollbar_groove_is_dark_and_handle_is_light(self) -> None:
+        # Qt 不会把 QScrollBar 的透明背景传给 add-page/sub-page，必须显式上色，
+        # 否则槽会退化成白色，和深色页面形成一条刺眼的白条。
+        self.assertIn("QScrollBar::add-page:vertical", QSS)
+        self.assertIn("QScrollBar::sub-page:vertical", QSS)
+        self.assertIn(f"QScrollBar:vertical {{ background: #333c4d;", QSS)
+        self.assertIn(f"QScrollBar::handle:vertical {{ background: {C['text']};", QSS)
+        self.assertNotIn("QScrollBar:vertical {{ background: transparent;", QSS)
 
 
 class _NoPersistManager(DownloadManager):
