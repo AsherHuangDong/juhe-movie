@@ -70,6 +70,18 @@ class WorkAggregateTest(unittest.TestCase):
         self.assertEqual(same.source_id, "b")       # 集数更多的源做默认
         self.assertEqual(len(items), 3)
 
+    def test_same_source_different_versions_are_two_cards(self) -> None:
+        s1 = Source("a", "甲源", "https://a.test")
+        a = _Adapter(s1, [
+            _item("同一部剧", "a-censored", "a", "甲源", 1),
+            _item("同一部剧", "a-uncensored", "a", "甲源", 1),
+        ])
+        feed = _WorkStream(_Service([(s1, a)]), "search", "同一部剧").get_page(1)
+        items = feed.sections[0].items
+        self.assertEqual(2, len(items))
+        self.assertEqual({"a-censored", "a-uncensored"}, {x.url for x in items})
+        self.assertTrue(all(x.source_count == 1 for x in items))
+
     def test_stream_pages_do_not_repeat_works(self) -> None:
         s1 = Source("a", "甲源", "https://a.test")
         s2 = Source("b", "乙源", "https://b.test")

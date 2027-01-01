@@ -205,6 +205,8 @@ class MissavAdapterTest(unittest.TestCase):
                              "https://missav.live/cn/search/abp532")
             self.assertEqual(page.total, 2)
             self.assertEqual(len(page.sections[0].items), 2)
+            self.assertEqual(page.sections[0].items[0].sub, "单集 · 2:12:18")
+            self.assertEqual(page.sections[0].items[1].sub, "無修正 · 单集 · 2:13:46")
 
     def test_detail_maps_ws_to_mirror_and_is_single_episode(self) -> None:
         with mock.patch("juhe.sites.modules.missav.requests.get",

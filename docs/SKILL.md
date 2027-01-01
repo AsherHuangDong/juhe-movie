@@ -100,6 +100,7 @@ spec = c.resolve("youzi", detail.seasons[0].episodes[0])  # m3u8/mp4 直链
 
 - 详情页不再把同剧片源渲染成卡片或列表。打开时先用 `ContentStore.bind_detail()` 把当前详情挂到 `work_id`，预加载 `CatalogItem.variants` 里的全部源，再按 `match_title`/别名/0.94 以上近似候选在后台补齐全片源；拉取目标详情后 `bind_detail(..., work_id, confidence)` 记录别名和来源，最多 8 个源。所有源只参与集数与画质决策，不出现在详情页 UI。
 - 详情页集数以全部已知源的最大值为准（`pick_primary()`）：集数多的源做展示源，集数相同再比画质，保证一进详情就是“共 N 集”，不会先显示 2 集、切源后才变 3 集。页面不提供切源入口，避免同一部剧按源重复出现。
+- 作品级聚合要区分“跨源同剧”和“同源不同版本”：跨源同剧按 `work_id`/规范标题合并成一张卡；同一片源里标题相同但 URL 不同的条目（例如正片与無修正剪辑、2:12:18 与 2:13:46）是不同版本，必须各出一张卡，不能为了“一剧一卡”把两版合成一张。`_WorkStream._key` 用 `(source_id, url)` 维护同源版本索引，跨源仍落到同一 base key。
 - 播放和下载都按“集”选源（`pick_episode_source()`）：在确实包含该季/该集的源里，优先未锁定、画质最高；画质相同再选集数多的。某集只存在于低画质源时自动回退到有该集的源，所以“详情显示最大集数”和“默认最高清晰度”可以同时成立。
 - 画质优先用 `CatalogService.resolve()` 返回的 `PlaySpec.quality`（`1080P`、`1080x1920`、`4K` 等按短边像素比较），`PlaySpec.quality` 为空时退回详情 `meta` 里的分辨率标记，仍未知按 0 处理，不假装知道清晰度。按 `(normalize_title, source_id)` 缓存，避免每集重复解析。
 - 下载选中多集时用 `group_by_source()` 按最终源分组，再按 `source_id` 分别发 `downloadEpisodes`；每一集走它自己的最高画质源，但仍然是“点下载立即入队，解析在线程内完成”。

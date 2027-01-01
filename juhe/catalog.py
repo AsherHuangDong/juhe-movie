@@ -79,6 +79,9 @@ class _WorkStream:
         self.errors: List[Tuple[Source, str]] = []
         self.cards: Dict[str, CatalogItem] = {}
         self.seen: set[str] = set()
+        # 同一片源里标题相同但 URL 不同的条目是不同版本（如正片/無修正），
+        # 不能像跨源同剧那样合并成一张卡。
+        self._version_keys: Dict[str, Dict[Tuple[str, str], str]] = {}
         self.cache: Dict[int, CatalogPage] = {}
         self._rr = 0
         self._finished = False
@@ -131,7 +134,17 @@ class _WorkStream:
         item.work_id = work_id
         norm = normalize_title(item.title)
         prefix = f"cat:{self.category or '*'}:"
-        return f"{prefix}w{work_id}" if work_id else f"{prefix}t{norm}"
+        base = f"{prefix}w{work_id}" if work_id else f"{prefix}t{norm}"
+        # 跨源同剧合并成一张卡；同一片源里标题相同但 URL 不同的条目
+        # 是不同版本（例如正片与無修正），必须保留成两张卡。
+        ident = (str(item.source_id or ""), str(item.url or ""))
+        mapping = self._version_keys.setdefault(base, {})
+        if ident in mapping:
+            return mapping[ident]
+        same_source = any(sid == ident[0] for sid, _ in mapping)
+        key = f"{base}|u:{item.url}" if (ident[0] and same_source) else base
+        mapping[ident] = key
+        return key
 
     def _estimated_pages(self) -> int:
         """按各源真实页数和首页条数估算聚合页数。

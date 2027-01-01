@@ -419,10 +419,14 @@ class MissavAdapter(Adapter):
 
     def _item(self, raw: dict) -> CatalogItem:
         duration = str(raw.get("duration") or "").strip()
-        sub = "单集" + (f" · {duration}" if duration else "")
+        url = str(raw.get("url") or "").strip()
+        labels: List[str] = []
+        if "uncensored" in url.lower():
+            labels.append("無修正")
+        sub = " · ".join(labels + ["单集" + (f" · {duration}" if duration else "")])
         return CatalogItem(
             title=str(raw.get("title") or "").strip(),
-            url=str(raw.get("url") or "").strip(),
+            url=url,
             cover=str(raw.get("cover") or "").strip(),
             sub=sub,
             source_id=self.source.id, source_name=self.source.name, kind=self.kind,
