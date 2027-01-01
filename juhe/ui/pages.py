@@ -223,7 +223,6 @@ class DiscoverPage(QWidget):
         self._history_mode = False
         self._pages_primed = False
         self._loading = False
-        self._tail_mode = False
         self._cancel = threading.Event()
 
         root = QVBoxLayout(self)
@@ -492,8 +491,6 @@ class DiscoverPage(QWidget):
         cat = category_label(self.category)
         scope = "全部" if cat == "全部" else cat
         prefix = f"{scope}搜索" if self.keyword else cat
-        if self._tail_mode:
-            return f"{prefix} · {'各片源末页' if self._multi_source() else '末页'} / 共 {max(1, self.pages)} 页"
         return f"{prefix} · 第 {self.page} / {max(1, self.pages)} 页"
 
     def _set_pager_enabled(self, enabled: bool) -> None:
@@ -505,83 +502,19 @@ class DiscoverPage(QWidget):
         self.btn_last.setEnabled(enabled and page < pages)
         self.page_jump.setMaximum(pages)
         self.page_jump.setValue(page)
-        self.page_jump.setEnabled(enabled and pages > 1 and not self._tail_mode)
-        self.btn_jump.setEnabled(enabled and pages > 1 and not self._tail_mode)
-        if self._tail_mode:
-            # 末页是各源末页的只读合并视图，不是可继续 +1/-1 的顺序页。
-            self.btn_first.setEnabled(enabled and pages > 1)
-            self.btn_prev.setEnabled(False)
-            self.btn_next.setEnabled(False)
-            self.btn_last.setEnabled(False)
+        self.page_jump.setEnabled(enabled and pages > 1)
+        self.btn_jump.setEnabled(enabled and pages > 1)
 
     def _goto_page(self, target: int) -> None:
-        if self._tail_mode:
-            if target <= 1:
-                self._tail_mode = False
-                self.page = 1
-                self.reload(1)
-            return
         target = max(1, min(int(target or 1), max(1, self.pages)))
         self.page_jump.setValue(target)
-        if target >= self.pages:
-            self._load_tail()
-            return
         if target != self.page:
             self.reload(target)
 
-    def _multi_source(self) -> bool:
-        sources = self._category_sources()
-        return sources is None or len(sources) > 1
-
     def _on_last(self) -> None:
-        # 末页直达各源最后一页；即使只有一个源也不从头顺序扫。
-        self._load_tail()
-
-    def _load_tail(self) -> None:
-        """多源末页：只读各片源最后一页，不顺序扫 418 页。"""
-        self._cancel.set()
-        self._cancel = threading.Event()
-        cancel = self._cancel
-        self._req_seq += 1
-        req = self._req_seq
-        self._tail_mode = True
-        self._scroll_top()
-        self.stack.setCurrentWidget(self.placeholder)
-        self.placeholder.setText("正在读取各片源末页…")
-        self.page_count_label.setText("本页 — 部")
-        self.page_label.setText(self._pager_label_text())
-        self._set_pager_enabled(False)
-        self._loading = True
-        cat, sort = self.category, self.sort
-        feed_source = self._home_feed_source()
-        skip = sorted(self._skipped_sources)
-
-        def work():
-            return self.catalog.discover_tail(
-                sort, exclude=skip, category=cat, feed_source=feed_source,
-                cancel=cancel)
-
-        def ok(feed: object) -> None:
-            if req != self._req_seq or cancel.is_set():
-                return
-            self._render(feed)  # type: ignore[arg-type]
-
-        def bad(msg: str) -> None:
-            if req != self._req_seq or cancel.is_set():
-                return
-            self._loading = False
-            self._tail_mode = False
-            self.page_count_label.setText("本页 0 部")
-            self.placeholder.setText(f"末页加载失败：{msg}")
-            self.stack.setCurrentWidget(self.placeholder)
-            self.page_label.setText(self._pager_label_text())
-            self._set_pager_enabled(True)
-
-        run_async(work, ok, bad)
+        self._goto_page(self.pages)
 
     def _jump_to_page(self) -> None:
-        if self._tail_mode:
-            return
         target = int(self.page_jump.value())
         if not 1 <= target <= max(1, self.pages):
             self.page_jump.setValue(self.page)
@@ -642,7 +575,6 @@ class DiscoverPage(QWidget):
         self._cancel.set()
         self._cancel = threading.Event()
         cancel = self._cancel
-        self._tail_mode = False
         if page is not None:
             self.page = page
         if keyword is not None:
@@ -860,9 +792,6 @@ class DiscoverPage(QWidget):
 
         pages = max(1, int(getattr(feed, "pages", 1) or 1))
         self.pages = pages
-        if getattr(feed, "tail", False):
-            self._tail_mode = True
-            self.page = pages
         if not self.keyword:
             self._pages_by_category[self.category] = pages
         self.page_count_label.setText(f"本页 {len(merged)} 部")
@@ -923,9 +852,6 @@ class DiscoverPage(QWidget):
     def _on_category(self, btn: QPushButton) -> None:
         key = normalize_category(btn.property("categoryKey"))
         if key == self.category:
-            if self._tail_mode:
-                self._tail_mode = False
-                self.reload(1)
             return
         if self._history_mode:
             self._close_history()
@@ -946,12 +872,6 @@ class DiscoverPage(QWidget):
         self.reload(1, self.keyword)
 
     def _flip(self, delta: int) -> None:
-        if self._tail_mode:
-            if delta < 0:
-                self._tail_mode = False
-                self.page = 1
-                self.reload(1)
-            return
         target = self.page + delta
         if 1 <= target <= self.pages:
             self.reload(target)

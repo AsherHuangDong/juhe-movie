@@ -45,13 +45,6 @@ class _FakeCatalog:
         pages = int(self.pages_by_category.get(category, 2) or 2)
         return CatalogPage(sections=[], pages=pages, page=page, aggregated=True)
 
-    def discover_tail(self, sort="updated", exclude=None, category=None,
-                      feed_source=None, cancel=None):
-        self.calls.append(("tail", category, 0, feed_source))
-        pages = int(self.pages_by_category.get(category, 2) or 2)
-        return CatalogPage(sections=[], pages=pages, page=pages, aggregated=True,
-                           tail=True)
-
     def search_works(self, keyword, page=1, exclude=None, category=None,
                      cancel=None):
         self.calls.append(("search", category, page, keyword))
@@ -130,10 +123,8 @@ class DiscoverCategoryTest(unittest.TestCase):
             reload.assert_called_once_with(1)
             reload.reset_mock()
             page.btn_last.click()
-            reload.assert_not_called()
-            self.assertTrue(page._tail_mode)
-            self.assertEqual("tail", catalog.calls[-1][0])
-            page._tail_mode = False
+            reload.assert_called_once_with(5)
+            reload.reset_mock()
             page.page = 3
             page._set_pager_enabled(True)
             page.page_jump.setValue(4)
@@ -359,7 +350,7 @@ class DiscoverCategoryTest(unittest.TestCase):
             page._on_category(page.cat_group.buttons()[2])
         self.assertEqual(("discover", "other", 1, "j"), catalog.calls[-1])
 
-    def test_last_page_uses_tail_view_for_multi_source(self) -> None:
+    def test_last_page_is_normal_page_with_previous_enabled(self) -> None:
         catalog = _FakeCatalog({
             "drama": [Source("d", "短剧", "https://d.test", category="drama")],
             "other": [Source("o", "其他", "https://o.test", category="other")],
@@ -369,13 +360,36 @@ class DiscoverCategoryTest(unittest.TestCase):
         with patch("juhe.ui.pages.run_async", side_effect=lambda work, ok, bad: ok(work())):
             page.reload(1)
             page.btn_last.click()
-        self.assertTrue(page._tail_mode)
-        self.assertEqual(("tail", "all", 0, None), catalog.calls[-1])
-        self.assertIn("各片源末页", page.page_label.text())
+        self.assertEqual(("discover", "all", 418, None), catalog.calls[-1])
+        self.assertEqual("全部 · 第 418 / 418 页", page.page_label.text())
+        self.assertNotIn("末页", page.page_label.text())
+        self.assertTrue(page.btn_prev.isEnabled())
         self.assertFalse(page.btn_next.isEnabled())
         self.assertFalse(page.btn_last.isEnabled())
+        self.assertTrue(page.btn_jump.isEnabled())
 
-    def test_tail_failure_re_enables_pager(self) -> None:
+    def test_last_page_loading_uses_normal_copy(self) -> None:
+        catalog = _FakeCatalog({
+            "all": [Source("a", "全部", "https://a.test", category="drama")],
+        }, searchable={"all": True})
+        catalog.pages_by_category = {"all": 5}
+        page = _page(catalog)
+        page.category = "all"
+        page.pages = 5
+        page.page = 1
+        page._set_pager_enabled(True)
+        pending = []
+        with patch("juhe.ui.pages.run_async",
+                   side_effect=lambda work, ok, bad: pending.append((work, ok, bad))):
+            page.btn_last.click()
+        self.assertEqual("正在加载…", page.placeholder.text())
+        self.assertEqual("全部 · 第 5 / 5 页", page.page_label.text())
+        work, ok, _bad = pending[0]
+        ok(work())
+        self.assertTrue(page.btn_prev.isEnabled())
+        self.assertFalse(page.btn_next.isEnabled())
+
+    def test_last_page_failure_re_enables_previous(self) -> None:
         catalog = _FakeCatalog({
             "drama": [Source("d", "短剧", "https://d.test", category="drama")],
             "other": [Source("o", "其他", "https://o.test", category="other")],
@@ -388,9 +402,9 @@ class DiscoverCategoryTest(unittest.TestCase):
                    side_effect=lambda work, ok, bad: bad("超时")):
             page.btn_last.click()
         self.assertFalse(page._loading)
-        self.assertFalse(page.btn_first.isEnabled())
-        self.assertFalse(page.btn_prev.isEnabled())
-        self.assertTrue(page.btn_next.isEnabled())
+        self.assertTrue(page.btn_first.isEnabled())
+        self.assertTrue(page.btn_prev.isEnabled())
+        self.assertFalse(page.btn_next.isEnabled())
 
     def test_external_source_revision_clears_discover_cache(self) -> None:
         catalog = _FakeCatalog({

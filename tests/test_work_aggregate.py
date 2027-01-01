@@ -34,8 +34,10 @@ class _Adapter:
         self.pages = pages
         self.fail = fail
         self.asset_role = asset_role
+        self.calls = []
 
     def _page(self, page: int) -> CatalogPage:
+        self.calls.append(page)
         if self.fail:
             raise RuntimeError("boom")
         chunk = self.items[(page - 1) * 24: page * 24]
@@ -234,24 +236,41 @@ class WorkAggregateTest(unittest.TestCase):
             {x.url for x in p1.sections[0].items} & {x.url for x in p2.sections[0].items})
         self.assertIn("预告源 首页", p1.note)
 
-    def test_tail_page_reads_only_last_pages(self) -> None:
+    def test_deep_page_jumps_without_scanning_every_page(self) -> None:
         s1 = Source("a", "甲源", "https://a.test")
         s2 = Source("b", "乙源", "https://b.test")
-        a = _Adapter(s1, [_item(f"甲{i}", f"a{i}", "a", "甲源") for i in range(72)],
-                     pages=3)
-        b = _Adapter(s2, [_item(f"乙{i}", f"b{i}", "b", "乙源") for i in range(48)],
-                     pages=2)
-        calls = []
-        a.discover = lambda sort="updated", page=1: (calls.append(("a", page)), a._page(page))[1]
-        b.discover = lambda sort="updated", page=1: (calls.append(("b", page)), b._page(page))[1]
+        a = _Adapter(s1, [_item(f"甲{i}", f"a{i}", "a", "甲源") for i in range(240)],
+                     pages=10)
+        b = _Adapter(s2, [_item(f"乙{i}", f"b{i}", "b", "乙源") for i in range(120)],
+                     pages=5)
         stream = _WorkStream(_Service([(s1, a), (s2, b)]), "discover", "updated")
-        stream.pages.update({"a": 3, "b": 2})
+        stream.pages.update({"a": 10, "b": 5})
         stream._known_pages.update({"a", "b"})
-        feed = stream.tail_page()
-        self.assertTrue(feed.tail)
-        self.assertEqual([("a", 3), ("b", 2)], calls)
+        stream.first_page_size.update({"a": 24, "b": 24})
+        feed = stream.get_page(100)
+        # 第 100 页按比例直达各源深页，不把第 1~99 页顺序扫一遍。
+        self.assertEqual([10], a.calls)
+        self.assertEqual([5], b.calls)
+        self.assertEqual(100, feed.page)
+        self.assertEqual(100, feed.pages)
+        self.assertFalse(feed.tail)
         self.assertEqual(24, len(feed.sections[0].items))
-        self.assertIn("各片源末页", feed.note)
+
+    def test_last_page_has_previous_page_and_normal_note(self) -> None:
+        s1 = Source("a", "甲源", "https://a.test")
+        a = _Adapter(s1, [_item(f"甲{i}", f"a{i}", "a", "甲源") for i in range(120)],
+                     pages=5)
+        stream = _WorkStream(_Service([(s1, a)]), "discover", "updated")
+        stream.pages.update({"a": 5})
+        stream._known_pages.update({"a"})
+        stream.first_page_size.update({"a": 24})
+        feed = stream.get_page(5)
+        self.assertEqual(5, a.calls[0])
+        self.assertNotIn(1, a.calls)
+        self.assertEqual(24, len(feed.sections[0].items))
+        self.assertEqual(5, feed.page)
+        self.assertIn("本页", feed.note)
+        self.assertNotIn("末页", feed.note)
 
     def test_cancelled_page_raises_before_scan(self) -> None:
         import threading

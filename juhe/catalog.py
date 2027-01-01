@@ -175,6 +175,14 @@ class _WorkStream:
         # 不能像跨源同剧那样合并成一张卡。
         self._version_keys: Dict[str, Dict[Tuple[str, str], str]] = {}
         self.cache: Dict[int, CatalogPage] = {}
+        # 深页/尾页直达缓存：不进入顺序 cache，避免 len(cache) 被跳页污染。
+        self._jump_cache: "OrderedDict[int, CatalogPage]" = OrderedDict()
+        self._jump_seen: set[str] = set()
+        self._jump_idents: set[Tuple[str, str]] = set()
+        self._jump_signatures: set[frozenset] = set()
+        self._jump_fetched: set[Tuple[str, int]] = set()
+        self._jump_exhausted: set[str] = set()
+        self._depth_lock = threading.Lock()
         self._rr = 0
         self._finished = False
 
@@ -457,6 +465,20 @@ class _WorkStream:
                  time_budget: float = 45.0) -> CatalogPage:
         page_no = max(1, int(page_no))
         deadline = time.monotonic() + max(1.0, float(time_budget))
+        if page_no in self.cache:
+            return self.cache[page_no]
+        if page_no in self._jump_cache:
+            page = self._jump_cache[page_no]
+            self._jump_cache.move_to_end(page_no)
+            return page
+        # 跨多页跳转（自定义跳页/尾页）不再顺序扫前 N 页：按比例并发取
+        # 各源对应页，几秒内返回；相邻的上一页/下一页仍走连续流。
+        if page_no > len(self.cache) + 2 or (not self.cache and page_no > 1):
+            page = self.jump_page(page_no, cancel)
+            self._jump_cache[page_no] = page
+            while len(self._jump_cache) > 8:
+                self._jump_cache.popitem(last=False)
+            return page
         # 同一聚合流内部必须串行推进；不同流（切分类/切排序）各用各的锁，
         # 不能被一个 418 页的深扫描一起卡死。
         while True:
@@ -501,102 +523,178 @@ class _WorkStream:
             items.extend(list(getattr(sec, "items", []) or []))
         return items
 
-    def tail_page(self, cancel: Optional[threading.Event] = None) -> CatalogPage:
-        """多源聚合的“末尾页”：各片源最后一页合并，不去顺序扫上万部作品。
-
-        这不是顺序聚合的第 N 页，而是只读的“各源末页”视图；界面会明确
-        标成「各片源末页」，避免把估算页码伪装成真实扫描结果。
-        """
-        sources = list(self.sources)
-        if not sources:
-            return CatalogPage(sections=[], pages=1, page=1, note="还没有片源",
-                               aggregated=True, tail=True)
+    def _learn_depths(self, cancel: Optional[threading.Event] = None
+                      ) -> List[Tuple[Source, str]]:
+        """补齐各源真实页数；深页/尾页只需要每源第一页，不扫全流。"""
+        missing = [s for s in self.sources if s.id not in self._known_pages]
         errors: List[Tuple[Source, str]] = []
-        firsts: Dict[str, CatalogPage] = {}
-        lasts: Dict[str, CatalogPage] = {}
-        pending = [s for s in sources if s.id not in self._known_pages]
-        if pending:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(pending))) as pool:
-                futures = {pool.submit(self._fetch_source, s, 1): s for s in pending}
-                for fut, src in futures.items():
-                    try:
-                        page = fut.result(timeout=25)
-                    except Exception as exc:  # noqa: BLE001
-                        errors.append((src, str(exc)[:500]))
-                        continue
-                    firsts[src.id] = page
+        if not missing:
+            return errors
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(6, len(missing))) as pool:
+            futures = {pool.submit(self._fetch_source, s, 1): s for s in missing}
+            for fut, src in futures.items():
+                if cancel is not None and cancel.is_set():
+                    raise CatalogCancelled("请求已取消")
+                try:
+                    page = fut.result(timeout=25)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append((src, str(exc)[:500]))
+                    continue
+                with self._depth_lock:
                     self.pages[src.id] = max(1, int(getattr(page, "pages", 1) or 1))
                     self._known_pages.add(src.id)
                     self.first_page_size[src.id] = len(self._page_items(page))
+        return errors
 
-        wants: List[Tuple[Source, int]] = []
-        for src in sources:
-            if cancel is not None and cancel.is_set():
-                raise CatalogCancelled("请求已取消")
-            last = max(1, int(self.pages.get(src.id, 1) or 1))
-            if last <= 1 and src.id in firsts:
-                lasts[src.id] = firsts[src.id]
-            else:
-                wants.append((src, last))
-        if wants:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(wants))) as pool:
-                futures = {pool.submit(self._fetch_source, s, pg): s for s, pg in wants}
-                for fut, src in futures.items():
-                    try:
-                        lasts[src.id] = fut.result(timeout=25)
-                    except Exception as exc:  # noqa: BLE001
-                        errors.append((src, str(exc)[:500]))
+    def _jump_target(self, src: Source, page_no: int, total_pages: int) -> int:
+        """把聚合页码按深度比例映射到片源页码，首尾页严格对齐。"""
+        last = max(1, int(self.pages.get(src.id, 1) or 1))
+        if page_no <= 1:
+            return 1
+        if page_no >= total_pages:
+            return last
+        return max(1, min(last, int(math.floor(
+            page_no * last / float(max(1, total_pages))))))
 
-        buffers: Dict[str, List[CatalogItem]] = {}
-        for src in sources:
-            page = lasts.get(src.id) or firsts.get(src.id)
-            if page is not None:
-                buffers[src.id] = self._page_items(page)
+    def _fetch_jump_batch(self, pairs: List[Tuple[Source, int]],
+                          cancel: Optional[threading.Event],
+                          errors: List[Tuple[Source, str]]
+                          ) -> List[Tuple[Source, int, List[CatalogItem]]]:
+        """并发抓一小批片源页；每个源只取一页，互不排队。"""
+        todo = [(s, pg) for s, pg in pairs
+                if s.id not in self._jump_exhausted
+                and (s.id, pg) not in self._jump_fetched]
+        if not todo:
+            return []
+        results: List[Tuple[Source, int, List[CatalogItem]]] = []
+        pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(6, len(todo)))
+        try:
+            futures = {pool.submit(self._fetch_source, s, pg): (s, pg)
+                       for s, pg in todo}
+            for fut, (src, pg) in futures.items():
+                if cancel is not None and cancel.is_set():
+                    raise CatalogCancelled("请求已取消")
+                try:
+                    page = fut.result(timeout=25)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append((src, str(exc)[:500]))
+                    continue
+                self._jump_fetched.add((src.id, pg))
+                results.append((src, pg, self._page_items(page)))
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        return results
 
-        cards: List[CatalogItem] = []
-        seen: set[str] = set()
-        idents: set[Tuple[str, str]] = set()
-        # 末页可能和正常翻页并发；用流副本算卡片身份，避免改写主流的
-        # 版本键缓存，也避免相互抢 _page_lock 造成点击后等待。
+    def jump_page(self, page_no: int,
+                  cancel: Optional[threading.Event] = None) -> CatalogPage:
+        """深页/尾页直达：按页码比例并发取各源对应页，不再顺序扫全流。
+
+        正常翻到相邻页仍走 ``get_page`` 的连续流；只有跨多页跳转或尾页
+        才走这里。页面显示、上一页/下一页、页码框全部按普通分页处理。
+        """
+        page_no = max(1, int(page_no))
+        errors = self._learn_depths(cancel)
+        if cancel is not None and cancel.is_set():
+            raise CatalogCancelled("请求已取消")
+        # 每次跳页重新记录本页抓取范围；跨页去重仍靠 _jump_seen/_jump_signatures。
+        self._jump_fetched = set()
+        self._jump_exhausted = set()
+        fetched: Dict[str, List[int]] = {}
+        total_pages = max(page_no, self._estimated_pages())
+        # 第一次跳页时继承已经顺序看过的作品，避免第 100 页又出现第 1 页的卡。
+        if not self._jump_seen and not self._jump_idents:
+            self._jump_seen.update(self.seen)
+            self._jump_idents.update(self._shown_idents)
         keyer = copy.copy(self)
         keyer._version_keys = {k: dict(v) for k, v in self._version_keys.items()}
-        while len(cards) < self.PAGE_SIZE and any(buffers.values()):
-            progressed = False
-            for src in sources:
-                if len(cards) >= self.PAGE_SIZE:
-                    break
-                buf = buffers.get(src.id) or []
-                if not buf:
+
+        cards: List[CatalogItem] = []
+        previews: Dict[str, List[CatalogItem]] = {}
+
+        def consume(results: List[Tuple[Source, int, List[CatalogItem]]]) -> None:
+            for src, pg, items in results:
+                fetched.setdefault(src.id, []).append(pg)
+                if not items:
+                    self._jump_exhausted.add(src.id)
                     continue
-                raw = buf.pop(0)
-                progressed = True
-                if raw.asset_role == "preview" and not self.preview_feed:
+                signature = frozenset(
+                    (str(x.source_id or ""), str(x.url or ""))
+                    for x in items if str(x.url or ""))
+                if signature and signature in self._jump_signatures:
+                    # 该源这一页和之前跳过的页完全同内容（站点忽略深页码），
+                    # 不再重复占卡，标识为已到头。
+                    self._jump_exhausted.add(src.id)
                     continue
-                key = keyer._key(raw)
-                ident = (str(raw.source_id or ""), str(raw.url or ""))
-                if ident in idents or key in seen:
-                    continue
-                idents.add(ident)
-                seen.add(key)
-                if self.preview_feed:
-                    cards.append(self._preview_only_card(raw))
-                else:
+                if signature:
+                    self._jump_signatures.add(signature)
+                for raw in items:
+                    if len(cards) >= self.PAGE_SIZE:
+                        break
+                    key = keyer._key(raw)
+                    if raw.asset_role == "preview" and not self.preview_feed:
+                        previews.setdefault(key, []).append(raw)
+                        continue
+                    if self.preview_feed and raw.asset_role != "preview":
+                        continue
+                    ident = (str(raw.source_id or ""), str(raw.url or ""))
+                    if key in self._jump_seen or ident in self._jump_idents:
+                        continue
+                    self._jump_seen.add(key)
+                    self._jump_idents.add(ident)
+                    if self.preview_feed:
+                        cards.append(self._preview_only_card(raw))
+                        continue
                     raw.variants = [raw]
                     raw.extra.setdefault("_base_sub", str(raw.sub or ""))
+                    for preview in previews.pop(key, []):
+                        _attach_preview(raw, preview)
                     cards.append(raw)
-            if not progressed:
-                break
 
-        total_pages = max(1, self._estimated_pages())
-        ok = len(sources) - len({s.id for s, _ in errors})
-        scope = "各片源末页" if len(sources) > 1 else "末页"
-        note = f"{scope} · 本页 {len(cards)} 部 · 来自 {max(0, ok)} 个片源"
+        targets = [(s, self._jump_target(s, page_no, total_pages))
+                   for s in self.sources]
+        consume(self._fetch_jump_batch(targets, cancel, errors))
+        # 目标页不足 24 张时，向相邻片源页补；每个源最多补 5 页。
+        for delta in (1, -1, 2, -2, 3):
+            if len(cards) >= self.PAGE_SIZE:
+                break
+            more: List[Tuple[Source, int]] = []
+            for src in self.sources:
+                if src.id in self._jump_exhausted:
+                    continue
+                last = max(1, int(self.pages.get(src.id, 1) or 1))
+                base = self._jump_target(src, page_no, total_pages)
+                more.append((src, max(1, min(last, base + delta))))
+            consume(self._fetch_jump_batch(more, cancel, errors))
+
+        # 记下本页实际消费到的片源页，连续翻下一页时不会重复读已看过的页。
+        for src in self.sources:
+            seen_pages = fetched.get(src.id) or []
+            if seen_pages:
+                self.next_page[src.id] = max(
+                    int(self.next_page.get(src.id, 1) or 1), max(seen_pages) + 1)
+
+        if previews:
+            for card in cards:
+                key = keyer._key(card)
+                for preview in previews.pop(key, []):
+                    _attach_preview(card, preview)
+
+        ok = len(self.sources) - len({s.id for s, _ in errors})
+        if not cards and ok <= 0:
+            detail = errors[0][1] if errors else "没有可用片源"
+            raise CatalogScanTooSlow(f"第 {page_no} 页加载失败：{detail[:120]}")
+        translate = getattr(self.service, "translate_cards", None)
+        if translate is not None:
+            translate(cards)
         return CatalogPage(
             sections=[Section("全部作品", cards)] if cards else [],
-            pages=max(1, total_pages), page=max(1, total_pages), note=note,
-            total_count=None, aggregated=True, tail=True,
-            source_total=len(sources), source_ok=max(0, ok), errors=errors,
-        )
+            pages=total_pages, page=page_no,
+            note=f"本页 {len(cards)} 部 · 来自 {max(0, ok)} 个片源",
+            total_count=None, aggregated=True,
+            source_total=len(self.sources), source_ok=max(0, ok),
+            errors=list(errors))
 
 
 class CatalogService:
@@ -773,17 +871,6 @@ class CatalogService:
         stream = self._stream_for("discover", sort, exclude, category,
                                   feed_source=feed_source)
         return stream.get_page(page, cancel=cancel)
-
-    def discover_tail(self, sort: str = "updated",
-                      exclude: Optional[List[str]] = None,
-                      category: Optional[str] = None,
-                      feed_source: Optional[str] = None,
-                      cancel: Optional[threading.Event] = None) -> CatalogPage:
-        """各片源末页合并视图；不顺序扫描聚合流的前 N 页。"""
-        self.refresh_if_changed()
-        stream = self._stream_for("discover", sort, exclude, category,
-                                  feed_source=feed_source)
-        return stream.tail_page(cancel=cancel)
 
     def source_asset_role(self, source_id: str) -> str:
         """片源适配器的资产角色：feature=正片源，preview=预告源。"""
