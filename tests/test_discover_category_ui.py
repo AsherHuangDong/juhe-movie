@@ -21,6 +21,7 @@ class _FakeCatalog:
     def __init__(self, sources_by_category, searchable=None) -> None:
         self.sources_by_category = sources_by_category
         self.searchable = searchable or {}
+        self.pages_by_category = {}
         self.calls = []
         self.rev = "1"
         self.role = {}
@@ -41,7 +42,8 @@ class _FakeCatalog:
     def discover_works(self, sort="updated", page=1, exclude=None, category=None,
                        feed_source=None):
         self.calls.append(("discover", category, page, feed_source))
-        return CatalogPage(sections=[], pages=2, page=page, aggregated=True)
+        pages = int(self.pages_by_category.get(category, 2) or 2)
+        return CatalogPage(sections=[], pages=pages, page=page, aggregated=True)
 
     def search_works(self, keyword, page=1, exclude=None, category=None):
         self.calls.append(("search", category, page, keyword))
@@ -97,11 +99,82 @@ class DiscoverCategoryTest(unittest.TestCase):
         with patch("juhe.ui.pages.run_async",
                    side_effect=lambda work, ok, bad: pending.append((work, ok, bad))):
             page.reload(2, force=True)
-        self.assertEqual("其他 · 第 2 页", page.page_label.text())
+        self.assertEqual("其他 · 第 2 / 5 页", page.page_label.text())
         self.assertNotIn("加载", page.page_label.text())
         self.assertFalse(page.btn_prev.isEnabled())
         self.assertFalse(page.btn_next.isEnabled())
         self.assertEqual(1, len(pending))
+
+    def test_pager_has_first_last_and_custom_jump(self) -> None:
+        catalog = _FakeCatalog({
+            "all": [Source("a", "全部", "https://a.test", category="drama")],
+        }, searchable={"all": True})
+        page = _page(catalog)
+        page.category = "all"
+        page.pages = 5
+        page.page = 3
+        page._set_pager_enabled(True)
+        with patch.object(page, "reload") as reload:
+            page.btn_first.click()
+            reload.assert_called_once_with(1)
+            reload.reset_mock()
+            page.btn_last.click()
+            reload.assert_called_once_with(5)
+            reload.reset_mock()
+            page.page_jump.setValue(4)
+            page.btn_jump.click()
+            reload.assert_called_once_with(4)
+
+    def test_category_switch_keeps_known_total_pages(self) -> None:
+        catalog = _FakeCatalog({
+            "all": [Source("a", "全部", "https://a.test", category="drama")],
+            "drama": [Source("d", "短剧", "https://d.test", category="drama")],
+            "other": [Source("o", "其他", "https://o.test", category="other")],
+        }, searchable={"all": True, "drama": True, "other": True})
+        page = _page(catalog)
+        page.category = "all"
+        page.pages = 12
+        page._pages_by_category["all"] = 12
+        page._pages_by_category["other"] = 7
+        with patch("juhe.ui.pages.run_async",
+                   side_effect=lambda work, ok, bad: None):
+            page._on_category(page.cat_group.buttons()[2])
+        self.assertEqual("other", page.category)
+        self.assertEqual(1, page.page)
+        self.assertEqual(7, page.pages)
+        self.assertIn("其他 · 第 1 / 7 页", page.page_label.text())
+        self.assertFalse(page.btn_last.isEnabled())
+
+    def test_prime_category_pages_fills_all_tabs(self) -> None:
+        catalog = _FakeCatalog({
+            "all": [Source("a", "全部", "https://a.test", category="drama")],
+            "drama": [Source("d", "短剧", "https://d.test", category="drama")],
+            "other": [Source("o", "其他", "https://o.test", category="other")],
+        }, searchable={"all": True, "drama": True, "other": True})
+        catalog.pages_by_category = {"all": 3, "drama": 5, "other": 9}
+        page = _page(catalog)
+        page.category = "all"
+        page.pages = 3
+        page._sources_rev = "1"
+        with patch("juhe.ui.pages.run_async",
+                   side_effect=lambda work, ok, bad: ok(work())):
+            page._prime_category_pages()
+        self.assertEqual({"all": 3, "drama": 5, "other": 9}, page._pages_by_category)
+        self.assertIn("全部 · 第 1 / 3 页", page.page_label.text())
+
+    def test_page_count_is_shown_at_top_not_in_pager(self) -> None:
+        catalog = _FakeCatalog({
+            "other": [Source("o", "其他", "https://o.test", category="other")],
+        }, searchable={"other": True})
+        page = _page(catalog)
+        page.category = "other"
+        item = CatalogItem(title="剧", url="https://o.test/a", source_id="o",
+                           source_name="其他")
+        feed = CatalogPage(sections=[Section("全部作品", [item])],
+                           pages=5, page=2, aggregated=True)
+        page._render(feed)
+        self.assertEqual("本页 1 部", page.page_count_label.text())
+        self.assertNotIn("本页", page.page_label.text())
 
     def test_all_category_uses_all_sources_and_is_searchable(self) -> None:
         catalog = _FakeCatalog({

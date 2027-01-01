@@ -6,12 +6,14 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QPushButton
 
 from juhe.domain import CatalogItem, Episode, PreviewAsset, Season, TitleDetail
@@ -63,10 +65,21 @@ class PreviewDetailUITest(unittest.TestCase):
     def _buttons(self) -> list[QPushButton]:
         return list(self.page.findChildren(QPushButton))
 
+    def test_detail_loading_is_centered_in_content_area(self) -> None:
+        with patch("juhe.ui.pages.run_async",
+                   side_effect=lambda work, ok, bad: None):
+            self.page.open("missav", "https://m.test/snos-377")
+        self.app.processEvents()
+        self.assertIs(self.page.stack.currentWidget(), self.page.loading)
+        self.assertTrue(self.page.loading.alignment() & Qt.AlignCenter)
+        self.assertEqual(self.page.stack.size(), self.page.loading.size())
+        self.assertEqual("正在汇总片源与画质…", self.page.loading.text())
+
     def test_feature_keeps_play_primary_and_preview_is_secondary(self) -> None:
         detail = self._feature()
         self.page.show_detail(detail, "missav", previews=detail.previews)
         self.page._render(detail, aggregate=False)
+        self.assertIs(self.page.stack.currentWidget(), self.page.scroll)
         self.assertEqual("▶  播放", self.page.btn_play.text())
         preview_buttons = [b for b in self._buttons() if "预告" in b.text()]
         self.assertTrue(preview_buttons, [b.text() for b in self._buttons()])

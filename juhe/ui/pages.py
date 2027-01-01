@@ -220,12 +220,17 @@ class DiscoverPage(QWidget):
         self._skipped_sources: set[str] = set()
         self._work_flow = None
         self._history_mode = False
+        self._pages_primed = False
+        self._loading = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 18, 22, 12)
         root.setSpacing(12)
 
         head, hlay = _page_header("发现", "一部剧一张卡 · 详情看全集，播放与下载自动选高清源")
+        self.page_count_label = QLabel("本页 — 部")
+        self.page_count_label.setObjectName("Mute")
+        hlay.insertWidget(1, self.page_count_label)
         self.search = SearchEdit()
         self.search.setFixedWidth(360)
         self.search.searchChanged.connect(self._on_search_changed)
@@ -320,19 +325,39 @@ class DiscoverPage(QWidget):
         pager = QHBoxLayout(self.pager_box)
         pager.setContentsMargins(0, 0, 0, 0)
         pager.setSpacing(8)
+        self.btn_first = ghost("首页")
         self.btn_prev = ghost("上一页")
         self.btn_next = ghost("下一页")
+        self.btn_last = ghost("尾页")
+        self.btn_first.clicked.connect(lambda: self._goto_page(1))
         self.btn_prev.clicked.connect(lambda: self._flip(-1))
         self.btn_next.clicked.connect(lambda: self._flip(1))
+        self.btn_last.clicked.connect(lambda: self._goto_page(self.pages))
         self.page_label = QLabel("第 1 / 1 页")
         self.page_label.setObjectName("Mute")
         self.page_label.setAlignment(Qt.AlignCenter)
+        self.page_label.setMinimumWidth(200)
+        self.page_jump = QSpinBox()
+        self.page_jump.setRange(1, 1)
+        self.page_jump.setSuffix(" 页")
+        self.page_jump.setFixedWidth(82)
+        self.page_jump.setAlignment(Qt.AlignCenter)
+        self.page_jump.setToolTip("输入页码后按回车，或点「跳转」")
+        self.btn_jump = ghost("跳转")
+        self.page_jump.editingFinished.connect(self._jump_to_page)
+        self.btn_jump.clicked.connect(self._jump_to_page)
         pager.addStretch(1)
+        pager.addWidget(self.btn_first)
         pager.addWidget(self.btn_prev)
         pager.addWidget(self.page_label)
         pager.addWidget(self.btn_next)
+        pager.addWidget(self.btn_last)
+        pager.addSpacing(6)
+        pager.addWidget(self.page_jump)
+        pager.addWidget(self.btn_jump)
         pager.addStretch(1)
         root.addWidget(self.pager_box)
+        self._set_pager_enabled(False)
         self.reload_history()
 
     # ---------------------------------------------------------- 历史记录
@@ -380,13 +405,13 @@ class DiscoverPage(QWidget):
 
 
     # ---------------------------------------------------------- 数据加载
-    def _category_sources(self) -> Optional[List[object]]:
+    def _category_sources(self, category: Optional[str] = None) -> Optional[List[object]]:
         """真实 CatalogService 有分类查询；测试假 catalog 没有时按“有源”处理。"""
         fn = getattr(self.catalog, "category_sources", None)
         if not callable(fn):
             return None
         try:
-            return list(fn(self.category))
+            return list(fn(category or self.category))
         except Exception:  # noqa: BLE001
             return None
 
@@ -399,16 +424,17 @@ class DiscoverPage(QWidget):
         except Exception:  # noqa: BLE001
             return True
 
-    def _home_feed_source(self) -> Optional[str]:
+    def _home_feed_source(self, category: Optional[str] = None) -> Optional[str]:
         """「其他」等分类的最后一个片源若是预告源，就让它成为首页推荐流。
 
         预告源没有正片选集，混进多源聚合时只会被挂到命中番号的正片上；
         当它是该分类最后新增的片源时，用户希望首页直接看到它，而不是
         回放旧片源的推荐。只对非「全部」分类生效，搜索仍走多源聚合。
         """
-        if self.category == "all" or self.keyword:
+        cat = category or self.category
+        if cat == "all" or self.keyword:
             return None
-        sources = self._category_sources() or []
+        sources = self._category_sources(cat) or []
         if not sources:
             return None
         last = sources[-1]
@@ -434,6 +460,7 @@ class DiscoverPage(QWidget):
         if self._sources_rev is not None and rev != self._sources_rev:
             self._discover_cache.clear()
             self._skipped_sources.clear()
+            self._pages_primed = False
             invalidate = getattr(self.catalog, "invalidate_works", None)
             if callable(invalidate):
                 invalidate()
@@ -454,15 +481,88 @@ class DiscoverPage(QWidget):
             self.search.setPlaceholderText(f"搜索{scope} / 剧名 / 标签")
 
     def _save_category_state(self) -> None:
-        self._pages_by_category[self.category] = self.pages
+        if not self.keyword:
+            self._pages_by_category[self.category] = self.pages
         self._keywords_by_category[self.category] = self.keyword
 
+    def _pager_label_text(self) -> str:
+        cat = category_label(self.category)
+        scope = "全部" if cat == "全部" else cat
+        prefix = f"{scope}搜索" if self.keyword else cat
+        return f"{prefix} · 第 {self.page} / {max(1, self.pages)} 页"
+
+    def _set_pager_enabled(self, enabled: bool) -> None:
+        pages = max(1, int(self.pages or 1))
+        page = max(1, min(int(self.page or 1), pages))
+        self.btn_first.setEnabled(enabled and page > 1)
+        self.btn_prev.setEnabled(enabled and page > 1)
+        self.btn_next.setEnabled(enabled and page < pages)
+        self.btn_last.setEnabled(enabled and page < pages)
+        self.page_jump.setMaximum(pages)
+        if not self.page_jump.hasFocus():
+            self.page_jump.setValue(page)
+        self.page_jump.setEnabled(enabled and pages > 1)
+        self.btn_jump.setEnabled(enabled and pages > 1)
+
+    def _goto_page(self, target: int) -> None:
+        target = max(1, min(int(target or 1), max(1, self.pages)))
+        if target != self.page:
+            self.reload(target)
+
+    def _jump_to_page(self) -> None:
+        target = int(self.page_jump.value())
+        if not 1 <= target <= max(1, self.pages):
+            self.page_jump.setValue(self.page)
+            return
+        self._goto_page(target)
+
+    def _prime_category_pages(self) -> None:
+        """首次取到页数后，把三个分类的总页数一次补齐，切 tab 不再跳。"""
+        if self.keyword:
+            return
+        cats = list(VIEW_CATEGORY_ORDER)
+        rev = self._sources_rev
+        sort = self.sort
+        skipped = sorted(self._skipped_sources)
+        feeds = {cat: self._home_feed_source(cat) for cat in cats}
+        sources_map = {cat: self._category_sources(cat) for cat in cats}
+
+        def work():
+            out: Dict[str, int] = {}
+            for cat in cats:
+                sources = sources_map.get(cat)
+                if sources is not None and not sources:
+                    out[cat] = 1
+                    continue
+                try:
+                    feed = self.catalog.discover_works(
+                        sort, 1, exclude=skipped, category=cat,
+                        feed_source=feeds.get(cat))
+                    out[cat] = max(1, int(getattr(feed, "pages", 1) or 1))
+                except Exception:  # noqa: BLE001
+                    continue
+            return out
+
+        def ok(out: object) -> None:
+            if self.keyword or sort != self.sort or rev != self._sources_rev or not out:
+                return
+            for cat, pages in dict(out).items():  # type: ignore[arg-type]
+                self._pages_by_category[cat] = max(1, int(pages or 1))
+            if self.category in self._pages_by_category:
+                self.pages = self._pages_by_category[self.category]
+                self.page_label.setText(self._pager_label_text())
+                if not self._loading:
+                    self._set_pager_enabled(True)
+
+        run_async(work, ok, lambda _msg: None)
+
     def _show_category_placeholder(self, text: str) -> None:
+        self._loading = False
         self.stack.setCurrentWidget(self.placeholder)
         self.placeholder.setText(text)
-        self.page_label.setText(f"{category_label(self.category)} · 第 1 页")
-        self.btn_prev.setEnabled(False)
-        self.btn_next.setEnabled(False)
+        self.page_count_label.setText("本页 0 部")
+        self.page_label.setText(self._pager_label_text())
+        self._set_pager_enabled(False)
         self.pager_box.show()
 
     def reload(self, page: Optional[int] = None, keyword: Optional[str] = None,
@@ -501,12 +601,10 @@ class DiscoverPage(QWidget):
 
         self.stack.setCurrentWidget(self.placeholder)
         self.placeholder.setText("正在搜索…" if self.keyword else "正在加载…")
-        label = category_label(self.category)
-        scope = "全部" if label == "全部" else label
-        prefix = f"{scope}搜索" if self.keyword else label
-        self.page_label.setText(f"{prefix} · 第 {self.page} 页")
-        self.btn_prev.setEnabled(False)
-        self.btn_next.setEnabled(False)
+        self.page_count_label.setText("本页 — 部")
+        self.page_label.setText(self._pager_label_text())
+        self._set_pager_enabled(False)
+        self._loading = True
 
         cat, kw, sort, pg = self.category, self.keyword, self.sort, self.page
 
@@ -531,6 +629,8 @@ class DiscoverPage(QWidget):
         def bad(msg: str) -> None:
             if req != self._req_seq:
                 return
+            self._loading = False
+            self.page_count_label.setText("本页 0 部")
             self.placeholder.setText(f"加载失败：{msg}")
             self.stack.setCurrentWidget(self.placeholder)
 
@@ -613,6 +713,7 @@ class DiscoverPage(QWidget):
         self.reload(self.page, force=True)
 
     def _render(self, feed) -> None:
+        self._loading = False
         self.reload_history()
         self._scroll_top()
         for w in self._groups:
@@ -642,6 +743,9 @@ class DiscoverPage(QWidget):
         source_total = int(getattr(feed, "source_total", 0) or 0)
         source_ok = int(getattr(feed, "source_ok", 0) or 0)
         note = str(getattr(feed, "note", "") or "")
+        # 本页数量固定放在页头，作品区标题不再重复。
+        note = " · ".join(part for part in note.split(" · ")
+                          if not part.startswith("本页 "))
         head_note = note
         if source_total:
             head_note = f"{source_ok}/{source_total} 个片源可用 · {note}" if note else f"{source_ok}/{source_total} 个片源可用"
@@ -675,20 +779,14 @@ class DiscoverPage(QWidget):
 
         pages = max(1, int(getattr(feed, "pages", 1) or 1))
         self.pages = pages
-        self._pages_by_category[self.category] = pages
-        cat = category_label(self.category)
-        scope = "全部" if cat == "全部" else cat
-        if self.keyword:
-            self.page_label.setText(
-                f"{scope}搜索 · 第 {self.page} / {self.pages} 页 · 本页 {len(merged)} 部")
-        elif getattr(feed, "aggregated", False):
-            self.page_label.setText(
-                f"{cat} · 第 {self.page} / {self.pages} 页 · 本页 {len(merged)} 部")
-        else:
-            self.page_label.setText(
-                f"{cat} · 第 {self.page} / {self.pages} 页 · 本页 {len(merged)} 部")
-        self.btn_prev.setEnabled(self.page > 1)
-        self.btn_next.setEnabled(self.page < self.pages)
+        if not self.keyword:
+            self._pages_by_category[self.category] = pages
+        self.page_count_label.setText(f"本页 {len(merged)} 部")
+        self.page_label.setText(self._pager_label_text())
+        self._set_pager_enabled(True)
+        if not self.keyword and not self._pages_primed:
+            self._pages_primed = True
+            QTimer.singleShot(0, self._prime_category_pages)
 
         if self._history_mode:
             return
@@ -748,9 +846,9 @@ class DiscoverPage(QWidget):
         self.category = key
         # 按 TM-00 口径：切分类后目标分类回到第 1 页，跳过集合清空；
         # 缓存与搜索关键词按分类保留，但不恢复上次页码。
+        # 总页数按首次补齐的结果保留，避免加载时从「1/1」跳到真实页数。
         self.page = 1
-        self._pages_by_category[key] = 1
-        self.pages = 1
+        self.pages = max(1, int(self._pages_by_category.get(key, 1) or 1))
         self.keyword = self._keywords_by_category.get(key, "")
         self._skipped_sources.clear()
         # 不搜索的分类不保留不可用的关键词，直接回到可浏览状态。
@@ -770,6 +868,7 @@ class DiscoverPage(QWidget):
             self._close_history()
         self.sort = str(btn.property("sortKey") or "updated")
         self.page = 1
+        self._pages_primed = False
         self._skipped_sources.clear()
         self.reload(1)
 
@@ -1052,13 +1151,16 @@ class DetailPage(QWidget):
         self.body_lay.setContentsMargins(0, 0, 8, 0)
         self.body_lay.setSpacing(16)
         self.scroll.setWidget(self.body)
-        root.addWidget(self.scroll, 1)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.scroll)
+        root.addWidget(self.stack, 1)
 
+        # 详情页加载态与内容同层，在可视区垂直水平居中，不再贴底。
         self.loading = QLabel("正在加载详情…")
         self.loading.setAlignment(Qt.AlignCenter)
-        self.loading.setStyleSheet(f"color:{C['text_mute']};")
-        root.addWidget(self.loading)
-        self.loading.hide()
+        self.loading.setStyleSheet(f"color:{C['text_mute']}; font-size:13px;")
+        self.stack.addWidget(self.loading)
+        self.stack.setCurrentWidget(self.scroll)
 
     # ---------------------------------------------------------- 加载
     def open(self, source_id: str, url: str,
@@ -1082,7 +1184,7 @@ class DetailPage(QWidget):
         gen = self._load_gen
         self._clear_body()
         self.loading.setText("正在汇总片源与画质…")
-        self.loading.show()
+        self.stack.setCurrentWidget(self.loading)
 
         seeds: List[Tuple[str, str, str]] = []
         seen: set[Tuple[str, str]] = set()
@@ -1158,12 +1260,11 @@ class DetailPage(QWidget):
         def ok(result: object) -> None:
             if gen != self._load_gen:
                 return  # 旧详情的异步结果晚到，不能覆盖当前页
-            self.loading.hide()
             rows, quality, previews, preview_detail = result  # type: ignore[misc]
             self.previews = list(previews or [])
             if not rows and preview_detail is None:
                 self.loading.setText("加载失败：没有拿到详情")
-                self.loading.show()
+                self.stack.setCurrentWidget(self.loading)
                 return
             self._known = {str(d.source_id): d for d in rows if d.all_episodes}
             self._quality = dict(quality or {})
@@ -1177,7 +1278,7 @@ class DetailPage(QWidget):
             if gen != self._load_gen:
                 return
             self.loading.setText(f"加载失败：{msg}")
-            self.loading.show()
+            self.stack.setCurrentWidget(self.loading)
 
         run_async(work, ok, bad)
 
@@ -1239,7 +1340,6 @@ class DetailPage(QWidget):
             detail.source_id = source_id
         self._known[str(detail.source_id or source_id)] = detail
         self._quality = {}
-        self.loading.hide()
         self._render(detail)
 
     @staticmethod
@@ -1267,6 +1367,7 @@ class DetailPage(QWidget):
 
     def _render(self, detail: TitleDetail, aggregate: bool = True) -> None:
         self._clear_body()  # 渲染前再清一次，避免任何迟到的旧布局残留
+        self.stack.setCurrentWidget(self.scroll)
         self.detail = detail
         if not self.previews and getattr(detail, "previews", None):
             self.previews = list(detail.previews or [])
