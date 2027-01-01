@@ -408,7 +408,7 @@ class DiscoverPage(QWidget):
         elif not searchable:
             self.search.setPlaceholderText("该分类暂不支持站内搜索，可翻页浏览")
         else:
-            self.search.setPlaceholderText("搜索剧名 / 标签")
+            self.search.setPlaceholderText("搜索全部分类 / 剧名 / 标签")
 
     def _save_category_state(self) -> None:
         self._pages_by_category[self.category] = self.pages
@@ -461,7 +461,9 @@ class DiscoverPage(QWidget):
         def work():
             skip = sorted(self._skipped_sources)
             if kw:
-                return self.catalog.search_works(kw, pg, exclude=skip, category=cat)
+                # 搜索跟站内搜索一致，覆盖全部启用片源；分类 chip 只过滤发现页。
+                # 否则默认在「短剧」页搜 missav 的标题会永远搜不到。
+                return self.catalog.search_works(kw, pg, exclude=skip)
             return self.catalog.discover_works(sort, pg, exclude=skip, category=cat)
 
         def ok(feed: object) -> None:
@@ -619,7 +621,11 @@ class DiscoverPage(QWidget):
         self.pages = pages
         self._pages_by_category[self.category] = pages
         cat = category_label(self.category)
-        if getattr(feed, "aggregated", False):
+        if self.keyword:
+            # 搜索是全局的，页码文案不再挂当前分类，避免误以为只搜了「短剧」。
+            self.page_label.setText(
+                f"搜索 · 第 {self.page} / {self.pages} 页 · 本页 {len(merged)} 部")
+        elif getattr(feed, "aggregated", False):
             self.page_label.setText(f"{cat} · 第 {self.page} 页 · 本页 {len(merged)} 部")
         else:
             self.page_label.setText(

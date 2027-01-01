@@ -112,6 +112,18 @@ class DiscoverCategoryTest(unittest.TestCase):
         self.assertEqual(page.keyword, "词")
         self.assertEqual(page.search.text(), "词")
 
+    def test_search_queries_all_categories(self) -> None:
+        catalog = _FakeCatalog({
+            "drama": [Source("d", "短剧", "https://d.test", category="drama")],
+            "other": [Source("o", "其他", "https://o.test", category="other")],
+        }, searchable={"drama": True, "other": True})
+        page = _page(catalog)
+        with patch("juhe.ui.pages.run_async", side_effect=lambda work, ok, bad: ok(work())):
+            page.reload(1)
+            page._on_search_changed("老师")
+        self.assertEqual(catalog.calls[-1], ("search", None, 1, "老师"))
+        self.assertIn("搜索 · 第 1", page.page_label.text())
+
     def test_no_source_category_shows_placeholder_without_request(self) -> None:
         catalog = _FakeCatalog({
             "drama": [Source("d", "短剧", "https://d.test", category="drama")],
