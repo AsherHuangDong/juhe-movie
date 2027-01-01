@@ -20,6 +20,16 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $Root
 
+# 固定 Python 哈希种子，避免 PyInstaller 归档顺序随进程随机化；
+# 固定 SOURCE_DATE_EPOCH，避免 PE 头/归档时间戳随构建时刻变化。
+$env:PYTHONHASHSEED = "0"
+if (-not $env:SOURCE_DATE_EPOCH) {
+    $epoch = (& git show -s --format=%ct HEAD 2>$null)
+    if ($LASTEXITCODE -eq 0 -and $epoch) {
+        $env:SOURCE_DATE_EPOCH = "$epoch".Trim()
+    }
+}
+
 function Test-Python($exe, [string[]]$prefix = @()) {
     try {
         $callArgs = @($prefix) + @("-c", "import PyInstaller, PySide6; print('ok')")
