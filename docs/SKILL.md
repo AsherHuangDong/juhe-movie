@@ -73,7 +73,7 @@ spec = c.resolve("youzi", detail.seasons[0].episodes[0])  # m3u8/mp4 直链
 ## 发现页分页与错误出口
 
 - 分页语义分开：`CatalogPage.total` 是当前页条目数，`CatalogPage.total_count` 是站点声明的全站/搜索结果总数，`total_actual` 在缺失时回退当前页。发现页必须用 `total_actual` 汇总，不能拿当前页条数当总数；新适配器要在 `discover()`/`search()` 回填真实总数。
-- 搜索输入变化先把页码重置为 1，页码标签直接显示目标页（`分类 · 第 N / M 页`，M 取当前已知总页数），并禁用上一页/下一页；加载状态只放在内容区，页码标签不再显示「正在加载」。
+- 搜索输入变化先把页码重置为 1，页码标签直接显示目标页（`分类 · 第 N 页`），并禁用上一页/下一页；加载状态只放在内容区，页码标签不再显示「正在加载」。
 - 片源错误统一走 `juhe/errors.py` 的 `humanize_error()`：文案只从 `errorClass`（network/http/parse/dependency）派生，并按“网络 / 权限 / 站点改版 / 本机组件”给不同下一步动作（`http` 内再分 401/403、429、5xx；本地目录权限与磁盘满单独覆盖），不再维护 tls/timeout/auth 旧分类；技术原文只进 `detail`，默认折叠。发现页错误卡片按钮固定为「重试 / 跳过该源 / 详情 / 日志」；跳过只对本次运行生效，排序/搜索/刷新后清空。generic 适配器的 `discover` 现在把 `one_source()` 的 `error` 上抛为片源错误，不再把 403/解析失败算成“可用但 0 部作品”；无真实分页证据的源不显示“下一页”。
 - 不允许把 `HTTPConnectionPool(...)`、`SSLError(...)`、堆栈或异常类型直接当正文显示；技术原文只能出现在可展开的详情里。
 - 错误出口必须同时给「人话标题 + 处置建议 + 技术原文 + 本机日志路径」：发现页错误卡、播放器 `PlayerNotice`、下载页失败横幅共用 `juhe/ui/error_view.py`；下载页横幅按钮「详情 / 日志」打开 `ErrorDialog`，播放器按钮为「详情 / 日志」（展开后含 `file:///` 链接）。日志文件在 `<JUHE_DATA_DIR>\juhe_app.log`，2MB 轮转，写入前会脱敏 `token/sign/cookie/session` 等查询参数。

@@ -97,7 +97,7 @@ class DiscoverCategoryTest(unittest.TestCase):
         with patch("juhe.ui.pages.run_async",
                    side_effect=lambda work, ok, bad: pending.append((work, ok, bad))):
             page.reload(2, force=True)
-        self.assertEqual("其他 · 第 2 / 5 页", page.page_label.text())
+        self.assertEqual("其他 · 第 2 页", page.page_label.text())
         self.assertNotIn("加载", page.page_label.text())
         self.assertFalse(page.btn_prev.isEnabled())
         self.assertFalse(page.btn_next.isEnabled())

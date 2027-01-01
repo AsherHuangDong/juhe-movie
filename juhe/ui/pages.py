@@ -504,7 +504,7 @@ class DiscoverPage(QWidget):
         label = category_label(self.category)
         scope = "全部" if label == "全部" else label
         prefix = f"{scope}搜索" if self.keyword else label
-        self.page_label.setText(f"{prefix} · 第 {self.page} / {self.pages} 页")
+        self.page_label.setText(f"{prefix} · 第 {self.page} 页")
         self.btn_prev.setEnabled(False)
         self.btn_next.setEnabled(False)
 
