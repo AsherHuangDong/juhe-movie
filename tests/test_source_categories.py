@@ -24,8 +24,10 @@ class CategoryValueTest(unittest.TestCase):
         self.assertEqual(normalize_category(None), "drama")
         self.assertEqual(normalize_category(""), "drama")
         self.assertEqual(normalize_category("OTHER"), "other")
+        self.assertEqual(normalize_category("all"), "all")
         self.assertEqual(normalize_category("adult"), "drama")
         self.assertEqual(category_label("other"), "其他")
+        self.assertEqual(category_label("all"), "全部")
 
     def test_source_defaults_to_drama(self) -> None:
         self.assertEqual(Source("s", "源", "https://s.test").category, "drama")

@@ -20,8 +20,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComb
 from .. import diagnostics as diag
 from .. import library as lib
 from .. import library_health as lib_health
-from ..categories import (CATEGORY_LABELS, CATEGORY_ORDER, DEFAULT_CATEGORY,
-                          category_label, normalize_category)
+from ..categories import (CATEGORY_LABELS, CATEGORY_ORDER, DEFAULT_VIEW_CATEGORY,
+                          VIEW_CATEGORY_ORDER, category_label, normalize_category)
 from ..config import DATA_DIR, Settings
 from ..domain import CatalogItem, Episode, TitleDetail
 from ..errors import ErrorInfo, humanize_error
@@ -199,19 +199,19 @@ class DiscoverPage(QWidget):
     resumeItem = Signal(str, str, int, int)  # source_id, detail_url, episode_index, position_ms
     toast = Signal(str)
 
-    SORTS = [("最新", "updated"), ("最热", "hot"), ("全部", "all")]
+    SORTS = [("最新", "updated"), ("最热", "hot"), ("综合", "all")]
 
     def __init__(self, catalog, history: Optional[HistoryStore] = None, parent=None) -> None:
         super().__init__(parent)
         self.catalog = catalog
         self.history = history or HistoryStore()
-        self.category = DEFAULT_CATEGORY
+        self.category = DEFAULT_VIEW_CATEGORY
         self.page = 1
         self.pages = 1
         self.sort = "updated"
         self.keyword = ""
-        self._pages_by_category: Dict[str, int] = {k: 1 for k in CATEGORY_ORDER}
-        self._keywords_by_category: Dict[str, str] = {k: "" for k in CATEGORY_ORDER}
+        self._pages_by_category: Dict[str, int] = {k: 1 for k in VIEW_CATEGORY_ORDER}
+        self._keywords_by_category: Dict[str, str] = {k: "" for k in VIEW_CATEGORY_ORDER}
         self._groups: List[QWidget] = []
         self._continue_rows: List[QWidget] = []
         self._discover_cache: "OrderedDict[Tuple[str, str, int], object]" = OrderedDict()
@@ -256,10 +256,10 @@ class DiscoverPage(QWidget):
         cat_bar.addWidget(cat_tip)
         self.cat_group = QButtonGroup(self)
         self.cat_group.setExclusive(True)
-        for i, key in enumerate(CATEGORY_ORDER):
+        for i, key in enumerate(VIEW_CATEGORY_ORDER):
             b = chip(CATEGORY_LABELS[key])
             b.setProperty("categoryKey", key)
-            b.setChecked(i == 0)
+            b.setChecked(key == DEFAULT_VIEW_CATEGORY)
             self.cat_group.addButton(b)
             cat_bar.addWidget(b)
         cat_bar.addStretch(1)
@@ -408,7 +408,9 @@ class DiscoverPage(QWidget):
         elif not searchable:
             self.search.setPlaceholderText("该分类暂不支持站内搜索，可翻页浏览")
         else:
-            self.search.setPlaceholderText("搜索全部分类 / 剧名 / 标签")
+            cat = category_label(self.category)
+            scope = "全部片源" if cat == "全部" else f"{cat}片源"
+            self.search.setPlaceholderText(f"搜索{scope} / 剧名 / 标签")
 
     def _save_category_state(self) -> None:
         self._pages_by_category[self.category] = self.pages
@@ -435,7 +437,10 @@ class DiscoverPage(QWidget):
 
         sources = self._category_sources()
         if sources is not None and not sources:
-            self._show_category_placeholder("该分类还没有片源，去「片源」页把分类设为「其他」")
+            hint = ("还没有启用任何片源，去「片源」页启用或新增"
+                    if self.category == "all"
+                    else "该分类还没有片源，去「片源」页把分类设为「其他」")
+            self._show_category_placeholder(hint)
             return
         if self.keyword and not self._category_searchable():
             self._show_category_placeholder("该分类暂不支持站内搜索，可翻页浏览")
@@ -461,9 +466,9 @@ class DiscoverPage(QWidget):
         def work():
             skip = sorted(self._skipped_sources)
             if kw:
-                # 搜索跟站内搜索一致，覆盖全部启用片源；分类 chip 只过滤发现页。
-                # 否则默认在「短剧」页搜 missav 的标题会永远搜不到。
-                return self.catalog.search_works(kw, pg, exclude=skip)
+                # 搜索严格跟随当前分类：短剧只搜短剧源，其他只搜其他源，
+                # 「全部」才搜索全部启用片源。
+                return self.catalog.search_works(kw, pg, exclude=skip, category=cat)
             return self.catalog.discover_works(sort, pg, exclude=skip, category=cat)
 
         def ok(feed: object) -> None:
@@ -621,12 +626,13 @@ class DiscoverPage(QWidget):
         self.pages = pages
         self._pages_by_category[self.category] = pages
         cat = category_label(self.category)
+        scope = "全部" if cat == "全部" else cat
         if self.keyword:
-            # 搜索是全局的，页码文案不再挂当前分类，避免误以为只搜了「短剧」。
             self.page_label.setText(
-                f"搜索 · 第 {self.page} / {self.pages} 页 · 本页 {len(merged)} 部")
+                f"{scope}搜索 · 第 {self.page} / {self.pages} 页 · 本页 {len(merged)} 部")
         elif getattr(feed, "aggregated", False):
-            self.page_label.setText(f"{cat} · 第 {self.page} 页 · 本页 {len(merged)} 部")
+            self.page_label.setText(
+                f"{cat} · 第 {self.page} / {self.pages} 页 · 本页 {len(merged)} 部")
         else:
             self.page_label.setText(
                 f"{cat} · 第 {self.page} / {self.pages} 页 · 本页 {len(merged)} 部")
@@ -700,9 +706,7 @@ class DiscoverPage(QWidget):
         if self.keyword and not self._category_searchable():
             self.keyword = ""
             self._keywords_by_category[key] = ""
-        self.search.blockSignals(True)
-        self.search.setText(self.keyword)
-        self.search.blockSignals(False)
+        self.search.set_text_silently(self.keyword)
         self.reload(1, self.keyword)
 
     def _flip(self, delta: int) -> None:

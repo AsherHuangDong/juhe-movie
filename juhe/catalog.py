@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import concurrent.futures
+import math
 import re
 import threading
 from collections import OrderedDict
 from typing import Dict, List, Optional, Tuple
 
-from .categories import normalize_category
+from .categories import ALL, normalize_category
 from .config import Settings
 from .content import ContentStore, normalize_title
 from .domain import CatalogItem, CatalogPage, Episode, PlaySpec, Section, Source, TitleDetail
@@ -64,13 +65,16 @@ class _WorkStream:
         self.mode = mode
         self.query = query
         self.category = normalize_category(category) if category is not None else None
+        # 「全部」只是不过滤源；不能拿 "all" 去和片源 category 比较。
+        self.source_category = None if self.category == ALL else self.category
         self.sources = [s for s in service.active()
                         if (not exclude or s.id not in set(exclude))
-                        and (self.category is None
-                             or normalize_category(getattr(s, "category", "")) == self.category)]
+                        and (self.source_category is None
+                             or normalize_category(getattr(s, "category", "")) == self.source_category)]
         self.buffers: Dict[str, List[CatalogItem]] = {s.id: [] for s in self.sources}
         self.next_page: Dict[str, int] = {s.id: 1 for s in self.sources}
         self.pages: Dict[str, int] = {s.id: 1 for s in self.sources}
+        self.first_page_size: Dict[str, int] = {s.id: 0 for s in self.sources}
         self.exhausted: set[str] = set()
         self.errors: List[Tuple[Source, str]] = []
         self.cards: Dict[str, CatalogItem] = {}
@@ -97,6 +101,8 @@ class _WorkStream:
         for sec in list(getattr(page, "sections", []) or []):
             items.extend(list(getattr(sec, "items", []) or []))
         self.pages[src.id] = max(1, int(getattr(page, "pages", 1) or 1))
+        if page_no == 1:
+            self.first_page_size[src.id] = len(items)
         self.next_page[src.id] = page_no + 1
         self.buffers[src.id].extend(items)
         if not items or page_no >= self.pages[src.id]:
@@ -127,6 +133,22 @@ class _WorkStream:
         prefix = f"cat:{self.category or '*'}:"
         return f"{prefix}w{work_id}" if work_id else f"{prefix}t{norm}"
 
+    def _estimated_pages(self) -> int:
+        """按各源真实页数和首页条数估算聚合页数。
+
+        站点搜索每页 12 条，聚合页每页 24 部，所以 400 个站点页只能撑
+        约 200 个聚合页。旧实现直接拿站点页数当聚合页数，会出现后半段
+        全是空页的分页假象。
+        """
+        total = 0
+        for src in self.sources:
+            site_pages = max(1, int(self.pages.get(src.id, 1) or 1))
+            page_size = max(0, int(self.first_page_size.get(src.id, 0) or 0))
+            total += site_pages * page_size
+        if not total:
+            return 1
+        return max(1, int(math.ceil(total / float(self.PAGE_SIZE))))
+
     def _build_page(self, page_no: int) -> CatalogPage:
         cards: List[CatalogItem] = []
         while len(cards) < self.PAGE_SIZE:
@@ -149,7 +171,7 @@ class _WorkStream:
         if self._finished:
             pages = max(1, page_no if cards else page_no - 1)
         else:
-            pages = max(page_no, max(self.pages.values(), default=1))
+            pages = max(page_no, self._estimated_pages())
         errors = list(self.errors)
         ok = len(self.sources) - len({s.id for s, _ in errors})
         note = f"本页 {len(cards)} 部 · 来自 {max(0, ok)} 个片源"
@@ -223,6 +245,8 @@ class CatalogService:
 
     def category_sources(self, category: str) -> List[Source]:
         key = normalize_category(category)
+        if key == ALL:
+            return self.sources()
         return [s for s in self.sources()
                 if normalize_category(getattr(s, "category", "")) == key]
 

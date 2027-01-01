@@ -62,7 +62,9 @@ def _is_detail_url(url: str) -> bool:
     host = (parts.hostname or "").lower()
     if not (host == "missav.live" or host.endswith(".missav.live")):
         return False
-    return bool(re.fullmatch(r"/cn/[^/]+/?", parts.path or ""))
+    # 搜索结果的详情链接会带镜像分区前缀（如 /dm18/cn/abp-532），
+    # 列表页也有不带前缀的 /cn/foo-one；两种都必须认。
+    return bool(re.fullmatch(r"(?:/dm\d+)?/cn/[^/]+/?", parts.path or ""))
 
 
 def _to_mirror(url: str) -> str:
@@ -342,17 +344,31 @@ class MissavAdapter(Adapter):
         return self._headers()
 
     def _get(self, url: str, referer: str = "") -> str:
-        response = requests.get(url, headers=self._headers(referer), timeout=30)
-        status = int(getattr(response, "status_code", 0) or 0)
-        text = str(getattr(response, "text", "") or "")
-        if status >= 400:
-            raise RuntimeError(f"missav 镜像 HTTP {status}：{url}")
-        if not text.strip():
-            raise RuntimeError(f"missav 镜像返回空页面：{url}")
-        low = text[:4000].lower()
-        if "just a moment" in low or "cf-chl" in low or "请稍候" in text[:4000]:
-            raise RuntimeError("missav 镜像返回 Cloudflare 挑战页，未拿到内容")
-        return text
+        last: Optional[BaseException] = None
+        for attempt in range(3):
+            try:
+                response = requests.get(url, headers=self._headers(referer), timeout=30)
+            except requests.RequestException as exc:
+                last = exc
+                if attempt < 2:
+                    time.sleep(0.4 * (attempt + 1))
+                    continue
+                raise RuntimeError(f"missav 镜像网络错误：{url}") from exc
+            status = int(getattr(response, "status_code", 0) or 0)
+            text = str(getattr(response, "text", "") or "")
+            # 429/5xx 是站点或链路瞬断，重试同一真实页码；4xx/挑战页不重试。
+            if status in (429, 500, 502, 503, 504) and attempt < 2:
+                time.sleep(0.4 * (attempt + 1))
+                continue
+            if status >= 400:
+                raise RuntimeError(f"missav 镜像 HTTP {status}：{url}")
+            if not text.strip():
+                raise RuntimeError(f"missav 镜像返回空页面：{url}")
+            low = text[:4000].lower()
+            if "just a moment" in low or "cf-chl" in low or "请稍候" in text[:4000]:
+                raise RuntimeError("missav 镜像返回 Cloudflare 挑战页，未拿到内容")
+            return text
+        raise last or RuntimeError(f"missav 镜像请求失败：{url}")
 
     def _list_url(self, page: int = 1) -> str:
         try:

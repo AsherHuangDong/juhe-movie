@@ -72,6 +72,27 @@ SEARCH_HTML = LIST_HTML + """
 </form>
 """
 
+DM_LIST_HTML = """
+<div class="thumbnail group">
+  <a href="https://missav.live/dm18/cn/abp-532">
+    <img class="lozad w-full" data-src="https://d.surrit.com/abp-532/cover-t.jpg">
+    <span class="absolute bottom-1 right-1 rounded-lg">2:12:18</span>
+  </a>
+  <div class="my-2 text-sm text-nord4 truncate">
+    <a href="https://missav.live/dm18/cn/abp-532">ABP-532 驯服Sana Imanaga。 1</a>
+  </div>
+</div>
+<div class="thumbnail group">
+  <a href="https://missav.live/dm13/cn/abp-532-uncensored-leak">
+    <img class="lozad w-full" data-src="https://d.surrit.com/abp-532-uncensored-leak/cover-t.jpg">
+    <span class="absolute bottom-1 right-1 rounded-lg">2:13:46</span>
+  </a>
+  <div class="my-2 text-sm text-nord4 truncate">
+    <a href="https://missav.live/dm13/cn/abp-532-uncensored-leak">ABP-532 驯服Sana Imanaga。 1</a>
+  </div>
+</div>
+"""
+
 
 class _Resp:
     def __init__(self, text: str = "", status_code: int = 200) -> None:
@@ -99,6 +120,14 @@ class MissavAdapterTest(unittest.TestCase):
         self.assertEqual(cards[0]["duration"], "12:34")
         self.assertEqual(cards[1]["url"], "https://missav.live/cn/foo-two")
         self.assertEqual(cards[1]["duration"], "2:00")
+
+    def test_search_cards_with_mirror_partition_prefix(self) -> None:
+        """搜索页详情链接带 /dm18、/dm13 分区前缀，不能被当成非详情链接丢掉。"""
+        cards = _parse_cards(DM_LIST_HTML, "https://missav.live/cn/search/abp532")
+        self.assertEqual(len(cards), 2)
+        self.assertTrue(cards[0]["url"].endswith("/dm18/cn/abp-532"))
+        self.assertTrue(cards[1]["url"].endswith("/dm13/cn/abp-532-uncensored-leak"))
+        self.assertEqual(cards[0]["title"], "ABP-532 驯服Sana Imanaga。 1")
 
     def test_total_pages_reads_site_marker(self) -> None:
         self.assertEqual(_total_pages(SEARCH_HTML), 4)
@@ -160,6 +189,15 @@ class MissavAdapterTest(unittest.TestCase):
             self.assertEqual(page2.page, 2)
             self.assertEqual(page2.pages, 4)
             self.assertIn("第 2/4 页", page2.note)
+
+    def test_search_parses_mirror_prefixed_cards(self) -> None:
+        with mock.patch("juhe.sites.modules.missav.requests.get",
+                        return_value=_Resp(DM_LIST_HTML)) as get:
+            page = self.a.search("abp532", 1)
+            self.assertEqual(get.call_args.args[0],
+                             "https://missav.live/cn/search/abp532")
+            self.assertEqual(page.total, 2)
+            self.assertEqual(len(page.sections[0].items), 2)
 
     def test_detail_maps_ws_to_mirror_and_is_single_episode(self) -> None:
         with mock.patch("juhe.sites.modules.missav.requests.get",

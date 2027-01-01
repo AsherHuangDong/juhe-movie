@@ -24,6 +24,13 @@ class _FakeCatalog:
         self.calls = []
 
     def category_sources(self, category):
+        if category == "all":
+            rows = []
+            for group in self.sources_by_category.values():
+                for src in group:
+                    if src not in rows:
+                        rows.append(src)
+            return rows
         return self.sources_by_category.get(category, [])
 
     def category_searchable(self, category):
@@ -55,19 +62,37 @@ class DiscoverCategoryTest(unittest.TestCase):
 
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_default_is_drama_and_switch_resets_page(self) -> None:
+    def test_default_is_all_and_switch_resets_page(self) -> None:
         catalog = _FakeCatalog({
             "drama": [Source("d", "短剧", "https://d.test", category="drama")],
             "other": [Source("o", "其他", "https://o.test", category="other")],
-        }, searchable={"drama": True, "other": True})
+        }, searchable={"all": True, "drama": True, "other": True})
         page = _page(catalog)
         with patch("juhe.ui.pages.run_async", side_effect=lambda work, ok, bad: ok(work())):
             page.reload(1)
+            self.assertEqual(page.category, "all")
             page.page, page.pages = 2, 5
-            page._on_category(page.cat_group.buttons()[1])
+            page._on_category(page.cat_group.buttons()[2])
         self.assertEqual(page.category, "other")
         self.assertEqual(page.page, 1)
         self.assertEqual(page.pages, 2)
+
+    def test_all_category_uses_all_sources_and_is_searchable(self) -> None:
+        catalog = _FakeCatalog({
+            "all": [Source("d", "短剧", "https://d.test", category="drama"),
+                    Source("o", "其他", "https://o.test", category="other")],
+            "drama": [Source("d", "短剧", "https://d.test", category="drama")],
+            "other": [Source("o", "其他", "https://o.test", category="other")],
+        }, searchable={"all": True, "drama": True, "other": True})
+        page = _page(catalog)
+        with patch("juhe.ui.pages.run_async", side_effect=lambda work, ok, bad: ok(work())):
+            page.reload(1)
+            page._on_category(page.cat_group.buttons()[0])
+            page._on_search_changed("老师")
+        self.assertEqual(page.category, "all")
+        self.assertEqual(catalog.calls[-1], ("search", "all", 1, "老师"))
+        self.assertIn("全部搜索", page.page_label.text())
+        self.assertIn("全部片源", page.search.placeholderText())
 
     def test_search_is_disabled_for_non_searchable_category(self) -> None:
         catalog = _FakeCatalog({
@@ -77,7 +102,7 @@ class DiscoverCategoryTest(unittest.TestCase):
         page = _page(catalog)
         with patch("juhe.ui.pages.run_async", side_effect=lambda work, ok, bad: ok(work())):
             page.reload(1)
-            page._on_category(page.cat_group.buttons()[1])
+            page._on_category(page.cat_group.buttons()[2])
         self.assertFalse(page.search.isEnabled())
         self.assertIn("暂不支持", page.search.placeholderText())
         self.assertEqual(catalog.calls[-1][1], "other")
@@ -91,7 +116,7 @@ class DiscoverCategoryTest(unittest.TestCase):
         page = _page(catalog)
         with patch("juhe.ui.pages.run_async", side_effect=lambda work, ok, bad: ok(work())):
             page.reload(1)
-            page._on_category(page.cat_group.buttons()[1])
+            page._on_category(page.cat_group.buttons()[2])
             page.keyword = "词"
             page.reload(1, "词")
         self.assertIn("暂不支持", page.placeholder.text())
@@ -107,12 +132,12 @@ class DiscoverCategoryTest(unittest.TestCase):
             page.reload(1)
             page.keyword = "词"
             page._keywords_by_category["drama"] = "词"
+            page._on_category(page.cat_group.buttons()[2])
             page._on_category(page.cat_group.buttons()[1])
-            page._on_category(page.cat_group.buttons()[0])
         self.assertEqual(page.keyword, "词")
         self.assertEqual(page.search.text(), "词")
 
-    def test_search_queries_all_categories(self) -> None:
+    def test_search_is_scoped_to_current_category(self) -> None:
         catalog = _FakeCatalog({
             "drama": [Source("d", "短剧", "https://d.test", category="drama")],
             "other": [Source("o", "其他", "https://o.test", category="other")],
@@ -120,9 +145,26 @@ class DiscoverCategoryTest(unittest.TestCase):
         page = _page(catalog)
         with patch("juhe.ui.pages.run_async", side_effect=lambda work, ok, bad: ok(work())):
             page.reload(1)
+            page._on_category(page.cat_group.buttons()[1])
             page._on_search_changed("老师")
-        self.assertEqual(catalog.calls[-1], ("search", None, 1, "老师"))
-        self.assertIn("搜索 · 第 1", page.page_label.text())
+        self.assertEqual(catalog.calls[-1], ("search", "drama", 1, "老师"))
+        self.assertIn("短剧搜索 · 第 1", page.page_label.text())
+
+    def test_same_keyword_can_be_searched_again_after_category_switch(self) -> None:
+        catalog = _FakeCatalog({
+            "drama": [Source("d", "短剧", "https://d.test", category="drama")],
+            "other": [Source("o", "其他", "https://o.test", category="other")],
+        }, searchable={"all": True, "drama": True, "other": True})
+        page = _page(catalog)
+        with patch("juhe.ui.pages.run_async", side_effect=lambda work, ok, bad: ok(work())):
+            page.reload(1)
+            page.search.setText("abp532")
+            page.search._emit_now()
+            page.cat_group.buttons()[1].click()
+            page.search.setText("abp532")
+            page.search._emit_now()
+        self.assertEqual(catalog.calls[-1], ("search", "drama", 1, "abp532"))
+        self.assertEqual(page.keyword, "abp532")
 
     def test_no_source_category_shows_placeholder_without_request(self) -> None:
         catalog = _FakeCatalog({
@@ -133,7 +175,7 @@ class DiscoverCategoryTest(unittest.TestCase):
         with patch("juhe.ui.pages.run_async", side_effect=lambda work, ok, bad: ok(work())):
             page.reload(1)
             before = len(catalog.calls)
-            page._on_category(page.cat_group.buttons()[1])
+            page._on_category(page.cat_group.buttons()[2])
         self.assertEqual(len(catalog.calls), before)
         self.assertIn("还没有片源", page.placeholder.text())
         self.assertFalse(page.search.isEnabled())
