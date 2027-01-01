@@ -8,6 +8,7 @@ import threading
 from collections import OrderedDict
 from typing import Dict, List, Optional, Tuple
 
+from .categories import normalize_category
 from .config import Settings
 from .content import ContentStore, normalize_title
 from .domain import CatalogItem, CatalogPage, Episode, PlaySpec, Section, Source, TitleDetail
@@ -57,12 +58,16 @@ class _WorkStream:
     PAGE_SIZE = 24
 
     def __init__(self, service: "CatalogService", mode: str, query: str,
-                 exclude: Optional[List[str]] = None) -> None:
+                 exclude: Optional[List[str]] = None,
+                 category: Optional[str] = None) -> None:
         self.service = service
         self.mode = mode
         self.query = query
+        self.category = normalize_category(category) if category is not None else None
         self.sources = [s for s in service.active()
-                        if not exclude or s.id not in set(exclude)]
+                        if (not exclude or s.id not in set(exclude))
+                        and (self.category is None
+                             or normalize_category(getattr(s, "category", "")) == self.category)]
         self.buffers: Dict[str, List[CatalogItem]] = {s.id: [] for s in self.sources}
         self.next_page: Dict[str, int] = {s.id: 1 for s in self.sources}
         self.pages: Dict[str, int] = {s.id: 1 for s in self.sources}
@@ -115,11 +120,12 @@ class _WorkStream:
 
     def _key(self, item: CatalogItem) -> str:
         if not str(item.title or "").strip():
-            return f"url:{item.source_id}:{item.url}"
+            return f"cat:{self.category or '*'}:url:{item.source_id}:{item.url}"
         work_id = self.service.match_title(item.title)
         item.work_id = work_id
         norm = normalize_title(item.title)
-        return f"w{work_id}" if work_id else f"t{norm}"
+        prefix = f"cat:{self.category or '*'}:"
+        return f"{prefix}w{work_id}" if work_id else f"{prefix}t{norm}"
 
     def _build_page(self, page_no: int) -> CatalogPage:
         cards: List[CatalogItem] = []
@@ -180,7 +186,7 @@ class CatalogService:
         self._sources: List[Source] = []
         self._adapters: Dict[str, object] = {}
         self._resolve_locks: Dict[str, threading.Lock] = {}
-        self._streams: "OrderedDict[Tuple[str, str, Tuple[str, ...]], _WorkStream]" = OrderedDict()
+        self._streams: "OrderedDict[Tuple[str, str, Tuple[str, ...], Optional[str]], _WorkStream]" = OrderedDict()
         self.refresh()
 
     def refresh(self) -> None:
@@ -196,6 +202,26 @@ class CatalogService:
 
     def active(self) -> List[Source]:
         return self.sources()
+
+    def category_sources(self, category: str) -> List[Source]:
+        key = normalize_category(category)
+        return [s for s in self.sources()
+                if normalize_category(getattr(s, "category", "")) == key]
+
+    def categories_present(self) -> List[str]:
+        seen = []
+        for s in self.sources():
+            key = normalize_category(getattr(s, "category", ""))
+            if key not in seen:
+                seen.append(key)
+        return seen
+
+    def category_searchable(self, category: str) -> bool:
+        """该分类是否至少有一个真实搜索入口；generic 且没有模板的不算。"""
+        for s in self.category_sources(category):
+            if getattr(s, "kind", "") != "generic" or str(getattr(s, "search_url", "") or "").strip():
+                return True
+        return False
 
     def adapters(self) -> Dict[str, object]:
         with self._lock:
@@ -227,30 +253,34 @@ class CatalogService:
         except Exception:  # noqa: BLE001
             return 0
 
-    def _stream_for(self, mode: str, query: str, exclude: Optional[List[str]]) -> _WorkStream:
-        key = (mode, str(query), tuple(sorted(exclude or [])))
+    def _stream_for(self, mode: str, query: str, exclude: Optional[List[str]],
+                    category: Optional[str] = None) -> _WorkStream:
+        category = normalize_category(category) if category is not None else None
+        key = (mode, str(query), tuple(sorted(exclude or [])), category)
         with self._agg_lock:
             stream = self._streams.get(key)
             if stream is None:
-                stream = _WorkStream(self, mode, str(query), exclude)
+                stream = _WorkStream(self, mode, str(query), exclude, category)
                 self._streams[key] = stream
-                while len(self._streams) > 6:
+                while len(self._streams) > 12:
                     self._streams.popitem(last=False)
             else:
                 self._streams.move_to_end(key)
             return stream
 
     def discover_works(self, sort: str = "updated", page: int = 1,
-                       exclude: Optional[List[str]] = None) -> CatalogPage:
+                       exclude: Optional[List[str]] = None,
+                       category: Optional[str] = None) -> CatalogPage:
         """发现页：按作品聚合，一页最多 24 部，不按片源拆成多份片单。"""
-        stream = self._stream_for("discover", sort, exclude)
+        stream = self._stream_for("discover", sort, exclude, category)
         with self._agg_lock:
             return stream.get_page(page)
 
     def search_works(self, keyword: str, page: int = 1,
-                     exclude: Optional[List[str]] = None) -> CatalogPage:
+                     exclude: Optional[List[str]] = None,
+                     category: Optional[str] = None) -> CatalogPage:
         """搜索页：同样按作品聚合，多个源命中同一部剧只出一张卡。"""
-        stream = self._stream_for("search", keyword, exclude)
+        stream = self._stream_for("search", keyword, exclude, category)
         with self._agg_lock:
             return stream.get_page(page)
 

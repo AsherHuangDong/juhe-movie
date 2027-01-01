@@ -14,6 +14,7 @@ class Source:
     kind: str = "generic"
     search_url: str = ""
     enabled: bool = True
+    category: str = "drama"
 
     @property
     def host(self) -> str:

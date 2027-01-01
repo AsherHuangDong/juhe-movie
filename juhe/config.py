@@ -8,6 +8,7 @@ import sys
 import threading
 from typing import Any, Dict, List
 
+from .categories import normalize_category
 from .domain import Source
 
 # 源码运行时 APP_DIR 是工程根；打包成 exe 后资源在 PyInstaller 的解包目录，
@@ -122,6 +123,7 @@ class Settings:
                 kind=str(item.get("kind") or "generic").strip(),
                 search_url=str(item.get("search_url") or "").strip(),
                 enabled=bool(item.get("enabled", True)),
+                category=normalize_category(item.get("category")),
             )
             if not src.id:
                 continue
@@ -135,7 +137,8 @@ class Settings:
             for row in spec_sources():
                 if row["id"] and row["id"] not in have and row.get("base"):
                     out.append(Source(**{k: row[k] for k in
-                                         ("id", "name", "base", "kind", "search_url", "enabled")}))
+                                         ("id", "name", "base", "kind", "search_url", "enabled",
+                                          "category")}))
         except Exception:  # noqa: BLE001
             pass
         return out
@@ -144,6 +147,7 @@ class Settings:
         raw = [{
             "id": s.id, "name": s.name, "base": s.base, "kind": s.kind,
             "search_url": s.search_url, "enabled": s.enabled,
+            "category": normalize_category(getattr(s, "category", "")),
             "note": self._source_notes.get(s.id, ""),
         } for s in sources]
         _write_json(SOURCES_FILE, raw)

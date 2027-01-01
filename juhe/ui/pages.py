@@ -20,6 +20,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComb
 from .. import diagnostics as diag
 from .. import library as lib
 from .. import library_health as lib_health
+from ..categories import (CATEGORY_LABELS, CATEGORY_ORDER, DEFAULT_CATEGORY,
+                          category_label, normalize_category)
 from ..config import DATA_DIR, Settings
 from ..domain import CatalogItem, Episode, TitleDetail
 from ..errors import ErrorInfo, humanize_error
@@ -203,13 +205,16 @@ class DiscoverPage(QWidget):
         super().__init__(parent)
         self.catalog = catalog
         self.history = history or HistoryStore()
+        self.category = DEFAULT_CATEGORY
         self.page = 1
         self.pages = 1
         self.sort = "updated"
         self.keyword = ""
+        self._pages_by_category: Dict[str, int] = {k: 1 for k in CATEGORY_ORDER}
+        self._keywords_by_category: Dict[str, str] = {k: "" for k in CATEGORY_ORDER}
         self._groups: List[QWidget] = []
         self._continue_rows: List[QWidget] = []
-        self._discover_cache: "OrderedDict[Tuple[str, int], object]" = OrderedDict()
+        self._discover_cache: "OrderedDict[Tuple[str, str, int], object]" = OrderedDict()
         self._req_seq = 0
         self._skipped_sources: set[str] = set()
         self._work_flow = None
@@ -241,6 +246,25 @@ class DiscoverPage(QWidget):
         hlay.addWidget(self.btn_history)
         self.sort_group.buttonClicked.connect(self._on_sort)
         root.addWidget(head)
+
+        # 分类切换条独占一行：标题行已有排序/搜索，1080 宽下再塞会挤压。
+        cat_bar = QHBoxLayout()
+        cat_bar.setContentsMargins(0, 0, 0, 0)
+        cat_bar.setSpacing(8)
+        cat_tip = QLabel("分类")
+        cat_tip.setObjectName("Mute")
+        cat_bar.addWidget(cat_tip)
+        self.cat_group = QButtonGroup(self)
+        self.cat_group.setExclusive(True)
+        for i, key in enumerate(CATEGORY_ORDER):
+            b = chip(CATEGORY_LABELS[key])
+            b.setProperty("categoryKey", key)
+            b.setChecked(i == 0)
+            self.cat_group.addButton(b)
+            cat_bar.addWidget(b)
+        cat_bar.addStretch(1)
+        self.cat_group.buttonClicked.connect(self._on_category)
+        root.addLayout(cat_bar)
 
         self.stack = QStackedWidget()
         self.scroll = QScrollArea()
@@ -355,6 +379,49 @@ class DiscoverPage(QWidget):
 
 
     # ---------------------------------------------------------- 数据加载
+    def _category_sources(self) -> Optional[List[object]]:
+        """真实 CatalogService 有分类查询；测试假 catalog 没有时按“有源”处理。"""
+        fn = getattr(self.catalog, "category_sources", None)
+        if not callable(fn):
+            return None
+        try:
+            return list(fn(self.category))
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _category_searchable(self) -> bool:
+        fn = getattr(self.catalog, "category_searchable", None)
+        if not callable(fn):
+            return True
+        try:
+            return bool(fn(self.category))
+        except Exception:  # noqa: BLE001
+            return True
+
+    def _apply_search_state(self) -> None:
+        sources = self._category_sources()
+        has_sources = True if sources is None else bool(sources)
+        searchable = has_sources and self._category_searchable()
+        self.search.setEnabled(searchable)
+        if not has_sources:
+            self.search.setPlaceholderText("该分类还没有片源")
+        elif not searchable:
+            self.search.setPlaceholderText("该分类暂不支持站内搜索，可翻页浏览")
+        else:
+            self.search.setPlaceholderText("搜索剧名 / 标签")
+
+    def _save_category_state(self) -> None:
+        self._pages_by_category[self.category] = self.pages
+        self._keywords_by_category[self.category] = self.keyword
+
+    def _show_category_placeholder(self, text: str) -> None:
+        self.stack.setCurrentWidget(self.placeholder)
+        self.placeholder.setText(text)
+        self.page_label.setText(f"{category_label(self.category)} · 第 1 页")
+        self.btn_prev.setEnabled(False)
+        self.btn_next.setEnabled(False)
+        self.pager_box.show()
+
     def reload(self, page: Optional[int] = None, keyword: Optional[str] = None,
                force: bool = False) -> None:
         if page is not None:
@@ -364,10 +431,19 @@ class DiscoverPage(QWidget):
         self._req_seq += 1
         req = self._req_seq
         self._scroll_top()
+        self._apply_search_state()
 
-        # 清空搜索时优先恢复缓存里的发现页，没有输入就不再发请求
+        sources = self._category_sources()
+        if sources is not None and not sources:
+            self._show_category_placeholder("该分类还没有片源，去「片源」页把分类设为「其他」")
+            return
+        if self.keyword and not self._category_searchable():
+            self._show_category_placeholder("该分类暂不支持站内搜索，可翻页浏览")
+            return
+
+        # 清空搜索时优先恢复当前分类缓存里的发现页，没有输入就不再发请求
         if not self.keyword and not force:
-            key = (self.sort, self.page)
+            key = (self.category, self.sort, self.page)
             cached = self._discover_cache.get(key)
             if cached is not None:
                 self._discover_cache.move_to_end(key)
@@ -380,19 +456,19 @@ class DiscoverPage(QWidget):
         self.btn_prev.setEnabled(False)
         self.btn_next.setEnabled(False)
 
-        kw, sort, pg = self.keyword, self.sort, self.page
+        cat, kw, sort, pg = self.category, self.keyword, self.sort, self.page
 
         def work():
             skip = sorted(self._skipped_sources)
             if kw:
-                return self.catalog.search_works(kw, pg, exclude=skip)
-            return self.catalog.discover_works(sort, pg, exclude=skip)
+                return self.catalog.search_works(kw, pg, exclude=skip, category=cat)
+            return self.catalog.discover_works(sort, pg, exclude=skip, category=cat)
 
         def ok(feed: object) -> None:
             if req != self._req_seq:
                 return
             if not kw:
-                self._remember_discover((sort, pg), feed)
+                self._remember_discover((cat, sort, pg), feed)
             self._render(feed)  # type: ignore[arg-type]
 
         def bad(msg: str) -> None:
@@ -403,10 +479,10 @@ class DiscoverPage(QWidget):
 
         run_async(work, ok, bad)
 
-    def _remember_discover(self, key: Tuple[str, int], groups: object) -> None:
+    def _remember_discover(self, key: Tuple[str, str, int], groups: object) -> None:
         self._discover_cache[key] = groups
         self._discover_cache.move_to_end(key)
-        while len(self._discover_cache) > 8:
+        while len(self._discover_cache) > 16:
             self._discover_cache.popitem(last=False)
 
     def invalidate_cache(self) -> None:
@@ -541,11 +617,13 @@ class DiscoverPage(QWidget):
 
         pages = max(1, int(getattr(feed, "pages", 1) or 1))
         self.pages = pages
+        self._pages_by_category[self.category] = pages
+        cat = category_label(self.category)
         if getattr(feed, "aggregated", False):
-            self.page_label.setText(f"第 {self.page} 页 · 本页 {len(merged)} 部")
+            self.page_label.setText(f"{cat} · 第 {self.page} 页 · 本页 {len(merged)} 部")
         else:
             self.page_label.setText(
-                f"第 {self.page} / {self.pages} 页 · 本页 {len(merged)} 部")
+                f"{cat} · 第 {self.page} / {self.pages} 页 · 本页 {len(merged)} 部")
         self.btn_prev.setEnabled(self.page > 1)
         self.btn_next.setEnabled(self.page < self.pages)
 
@@ -597,6 +675,30 @@ class DiscoverPage(QWidget):
             self.openItem.emit(item.source_id, item.url)
 
     # ---------------------------------------------------------- 交互
+    def _on_category(self, btn: QPushButton) -> None:
+        key = normalize_category(btn.property("categoryKey"))
+        if key == self.category:
+            return
+        if self._history_mode:
+            self._close_history()
+        self._save_category_state()
+        self.category = key
+        # 按 TM-00 口径：切分类后目标分类回到第 1 页，跳过集合清空；
+        # 缓存与搜索关键词按分类保留，但不恢复上次页码。
+        self.page = 1
+        self._pages_by_category[key] = 1
+        self.pages = 1
+        self.keyword = self._keywords_by_category.get(key, "")
+        self._skipped_sources.clear()
+        # 不搜索的分类不保留不可用的关键词，直接回到可浏览状态。
+        if self.keyword and not self._category_searchable():
+            self.keyword = ""
+            self._keywords_by_category[key] = ""
+        self.search.blockSignals(True)
+        self.search.setText(self.keyword)
+        self.search.blockSignals(False)
+        self.reload(1, self.keyword)
+
     def _flip(self, delta: int) -> None:
         target = self.page + delta
         if 1 <= target <= self.pages:
@@ -619,6 +721,7 @@ class DiscoverPage(QWidget):
             self._close_history()
         self.page = 1
         self.keyword = text
+        self._keywords_by_category[self.category] = text
         self._skipped_sources.clear()
         self.reload(1, text)
 
@@ -2159,14 +2262,14 @@ class SourcesPage(QWidget):
         root.setSpacing(10)
         root.addWidget(_page_header("片源", "契约 + 体检：先看能力，再看现在能不能用")[0])
 
-        self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(["启用", "名称", "地址", "类型", "体检", "说明"])
+        self.table = QTableWidget(0, 7)
+        self.table.setHorizontalHeaderLabels(["启用", "名称", "地址", "类型", "分类", "体检", "说明"])
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setShowGrid(False)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        for i, wdt in ((0, 60), (1, 130), (3, 90), (4, 116), (5, 250)):
+        for i, wdt in ((0, 60), (1, 120), (3, 80), (4, 72), (5, 110), (6, 210)):
             self.table.setColumnWidth(i, wdt)
         self.table.itemChanged.connect(self._on_item_changed)
         root.addWidget(self.table, 1)
@@ -2194,6 +2297,11 @@ class SourcesPage(QWidget):
         self.btn_test.clicked.connect(self._test)
         self.btn_add = primary("添加片源")
         self.btn_add.clicked.connect(self._add)
+        self.category = QComboBox()
+        for key in CATEGORY_ORDER:
+            self.category.addItem(CATEGORY_LABELS[key], key)
+        row2.addWidget(QLabel("分类"))
+        row2.addWidget(self.category)
         row2.addWidget(QLabel("搜索"))
         row2.addWidget(self.search_tpl, 1)
         row2.addWidget(self.btn_test)
@@ -2241,6 +2349,9 @@ class SourcesPage(QWidget):
             url_item.setToolTip(s.base)
             self.table.setItem(row, 2, url_item)
             self.table.setItem(row, 3, QTableWidgetItem(s.kind))
+            cat_item = QTableWidgetItem(category_label(s.category))
+            cat_item.setToolTip(f"内部分类：{s.category}")
+            self.table.setItem(row, 4, cat_item)
             info = self.health_rows.get(s.id) or {}
             hitem = QTableWidgetItem(health_text(info))
             hitem.setToolTip(health_tip(info))
@@ -2251,8 +2362,8 @@ class SourcesPage(QWidget):
             else:
                 color = C["err"] if info else C["text_mute"]
             hitem.setForeground(QColor(color))
-            self.table.setItem(row, 4, hitem)
-            self.table.setItem(row, 5, QTableWidgetItem(
+            self.table.setItem(row, 5, hitem)
+            self.table.setItem(row, 6, QTableWidgetItem(
                 self.settings.source_note(s.id) or ("内置" if s.id in ("youzi", "yeguo") else "")))
         self.table.blockSignals(False)
         self.btn_add.setEnabled(True)
@@ -2270,6 +2381,7 @@ class SourcesPage(QWidget):
         self.url.clear()
         self.name.clear()
         self.search_tpl.clear()
+        self.category.setCurrentIndex(0)
         self.btn_add.setText("添加片源")
 
     def _start_edit(self) -> None:
@@ -2281,6 +2393,8 @@ class SourcesPage(QWidget):
         self.url.setText(s.base)
         self.name.setText(s.name)
         self.search_tpl.setText(s.search_url or "")
+        pos = self.category.findData(normalize_category(s.category))
+        self.category.setCurrentIndex(pos if pos >= 0 else 0)
         self._editing = True
         self.btn_add.setText("保存修改")
         self.url.setFocus()
@@ -2313,6 +2427,7 @@ class SourcesPage(QWidget):
 
             s.kind = kind_for_url(url)
             s.search_url = self.search_tpl.text().strip()
+            s.category = normalize_category(self.category.currentData())
             self.settings.save_sources(self.sources)
             self.reload()
             self._reset_form()
@@ -2411,7 +2526,8 @@ class SourcesPage(QWidget):
         sid = host.replace(".", "-")[:32]
         tpl = self.search_tpl.text().strip()
         return Source(id=sid, name=name, base=url.rstrip("/"), kind=kind,
-                      search_url=tpl, enabled=True)
+                      search_url=tpl, enabled=True,
+                      category=normalize_category(self.category.currentData()))
 
     def _test(self) -> None:
         url = self.url.text().strip()

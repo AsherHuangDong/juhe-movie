@@ -30,6 +30,7 @@ from urllib.parse import quote, urljoin, urlsplit
 import requests
 
 from ..domain import CatalogItem, CatalogPage, Episode, PlaySpec, Season, Section, Source, TitleDetail
+from ..categories import normalize_category
 from .base import UA, Adapter
 
 SPEC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "specs")
@@ -296,6 +297,7 @@ def spec_sources() -> List[dict]:
             "kind": str(spec.get("kind") or spec.get("id")),
             "search_url": str(spec.get("search_url") or ""),
             "enabled": True,
+            "category": normalize_category(spec.get("category")),
             "note": str(spec.get("note") or "声明式站点（spec）"),
         })
     return out

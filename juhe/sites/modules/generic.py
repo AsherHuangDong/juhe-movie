@@ -20,11 +20,15 @@ class GenericAdapter(Adapter):
         import juhe_discover as disco
 
         raw = disco.one_source(self._src(), sort, page, 24)
+        err = str(raw.get("error") or "").strip()
+        if err:
+            # 403/解析失败不能被包装成“0 部作品”；交给发现页的片源错误卡。
+            raise RuntimeError(f"{self.source.name} 访问失败：{err}")
         items = [self._item(x) for x in (raw.get("items") or [])]
         return CatalogPage(
             sections=[Section(self.source.name, items, str(raw.get("note") or ""))],
             pages=max(1, int(raw.get("pages") or page)), page=page,
-            note=str(raw.get("error") or ""),
+            note=str(raw.get("note") or ""),
         )
 
     def search(self, keyword: str, page: int = 1) -> CatalogPage:
