@@ -15,19 +15,21 @@ from juhe.domain import (CatalogItem, CatalogPage, Episode, Section, Season, Sou
                          TitleDetail)
 from juhe.errors import humanize_error
 from juhe.evidence import ERROR_CLASSES
+from juhe.library import episode_inventory
 from juhe.health import (  # noqa: E402
     error_class_summary, health_text, health_tip, probe_source,
 )
+from juhe.ui.library_episodes import format_episode_ranges  # noqa: E402
 from juhe.ui.pages import LibraryPage  # noqa: E402
 
 
 class ErrorHumanizeTest(unittest.TestCase):
-    """humanize_error 只从 errorClass 派生，四类各一条固定单测。"""
+    """humanize_error 只从 errorClass 派生；http 再按状态码给不同的下一步动作。"""
 
     TITLES = {
-        "network": "连不上片源",
-        "http": "片源返回了错误状态",
-        "parse": "片源内容解析失败",
+        "network": "网络连接失败",
+        "http": "站点拒绝了请求",
+        "parse": "站点可能改版",
         "dependency": "本机缺少运行组件",
     }
 
@@ -37,7 +39,8 @@ class ErrorHumanizeTest(unittest.TestCase):
         info = humanize_error(exc)
         self.assertIn(info.errorClass, ERROR_CLASSES)
         self.assertEqual(info.errorClass, error_class)
-        self.assertEqual(info.title, self.TITLES[error_class])
+        if error_class != "http":
+            self.assertEqual(info.title, self.TITLES[error_class])
         self.assertTrue(info.hint, "提示不能为空")
         self.assertEqual(info.detail, raw, "技术原文只进 detail")
         self.assertEqual(humanize_error(raw).errorClass, error_class,
@@ -47,14 +50,27 @@ class ErrorHumanizeTest(unittest.TestCase):
     def test_network_copy(self) -> None:
         info = self._info("network", "HTTPConnectionPool: Max retries exceeded (SSLError)")
         self.assertNotIn("HTTPConnectionPool", info.title + info.hint)
+        self.assertIn("网络", info.title)
 
     def test_http_copy(self) -> None:
         info = self._info("http", "接口 HTTP 403：forbidden")
-        self.assertIn("4xx/5xx", info.hint)
+        self.assertEqual(info.title, "权限不足或登录失效")
+        self.assertIn("登录态", info.hint)
+
+    def test_http_rate_limit_copy(self) -> None:
+        info = self._info("http", "接口 HTTP 429：Too Many Requests")
+        self.assertEqual(info.title, "站点限流")
+        self.assertIn("限流", info.hint)
+
+    def test_http_5xx_copy(self) -> None:
+        info = self._info("http", "接口 HTTP 502：Bad Gateway")
+        self.assertEqual(info.title, "站点暂时故障")
+        self.assertIn("稍后重试", info.hint)
 
     def test_parse_copy(self) -> None:
         info = self._info("parse", "KeyError: 'videoUrl'")
-        self.assertIn("结构", info.hint)
+        self.assertEqual(info.title, "站点可能改版")
+        self.assertIn("更新适配器", info.hint)
 
     def test_dependency_copy(self) -> None:
         info = self._info("dependency", "ModuleNotFoundError: No module named 'Crypto'")
@@ -70,6 +86,52 @@ class CatalogPageTotalTest(unittest.TestCase):
     def test_total_actual_falls_back_to_items(self) -> None:
         page = CatalogPage(sections=[Section("x", [CatalogItem("a", "u")])])
         self.assertEqual(page.total_actual, 1)
+
+
+class EpisodeInventoryTest(unittest.TestCase):
+    """片库剧集总览的数据口径：全集、已有、缺集与可点播路径。"""
+
+    def test_merged_covers_all_episodes(self) -> None:
+        row = {"latest_local": 5, "latest_source": 5,
+               "files": [{"role": "merged", "episode": 5, "path": r"C:\剧-5.mp4",
+                          "name": "剧-5.mp4"}]}
+        inv = episode_inventory(row)
+        self.assertEqual(inv["max_episode"], 5)
+        self.assertEqual(inv["present"], [1, 2, 3, 4, 5])
+        self.assertEqual(inv["missing"], [])
+        self.assertEqual(inv["paths"][3], r"C:\剧-5.mp4")
+
+    def test_gap_against_source_is_visible(self) -> None:
+        row = {"latest_local": 3, "latest_source": 5,
+               "files": [
+                   {"role": "download", "episode": 1, "path": r"C:\剧-1.mp4",
+                    "name": "剧-1.mp4"},
+                   {"role": "download", "episode": 3, "path": r"C:\剧-3.mp4",
+                    "name": "剧-3.mp4"},
+               ]}
+        inv = episode_inventory(row)
+        self.assertEqual(inv["max_episode"], 5)
+        self.assertEqual(inv["present"], [1, 3])
+        self.assertEqual(inv["missing"], [2, 4, 5])
+        self.assertEqual(inv["present_count"], 2)
+
+    def test_range_file_expands(self) -> None:
+        row = {"latest_local": 20, "latest_source": 20,
+               "files": [{"role": "download", "episode": 20, "path": r"C:\剧-1-20.mp4",
+                          "name": "剧-1-20.mp4"}]}
+        inv = episode_inventory(row)
+        self.assertEqual(inv["present"], list(range(1, 21)))
+        self.assertEqual(inv["missing"], [])
+
+    def test_empty_row_has_no_episodes(self) -> None:
+        inv = episode_inventory({"latest_local": 0, "latest_source": 0, "files": []})
+        self.assertEqual(inv["max_episode"], 0)
+        self.assertEqual(inv["present"], [])
+        self.assertEqual(inv["missing"], [])
+
+    def test_missing_ranges_are_compact(self) -> None:
+        self.assertEqual(format_episode_ranges([2, 3, 4, 7]), "第 2–4、7 集")
+        self.assertEqual(format_episode_ranges([]), "无")
 
 
 class LibraryStatusTest(unittest.TestCase):

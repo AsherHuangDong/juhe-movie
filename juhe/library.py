@@ -73,6 +73,51 @@ def parse_filename(name: str) -> Dict[str, object]:
     return {"title": title or stem, "season": max(1, season), "episode": episode, "end": end}
 
 
+def episode_inventory(row: dict) -> Dict[str, object]:
+    """把一行片库拆成 1..最大集 的集图，供片库剧集总览使用。
+
+    ``merged`` 成片视为整段 1..N 都在；普通下载文件按文件名区间展开
+    （如 ``剧-1-20`` 覆盖 1..20）。最大集取本地与源最新的较大值，
+    因而“源有 10 集、本地只有 1/3 集”时能直接看出 2、4..10 缺。
+    """
+    files = [f for f in (row.get("files") or []) if isinstance(f, dict)]
+    if not files and row.get("path"):
+        files = [{"role": "merged", "episode": int(row.get("latest_local") or 0),
+                  "path": str(row.get("path") or ""),
+                  "name": os.path.basename(str(row.get("path") or ""))}]
+    max_episode = max(int(row.get("latest_local") or 0),
+                      int(row.get("latest_source") or 0))
+    present: set[int] = set()
+    paths: Dict[int, str] = {}
+
+    for item in files:
+        path = str(item.get("path") or "")
+        episode = int(item.get("episode") or 0)
+        meta = parse_filename(str(item.get("name") or ""))
+        start = int(meta.get("episode") or episode or 0)
+        end = int(meta.get("end") or start or 0)
+        if item.get("role") == "merged":
+            start, end = 1, max(start, end, episode)
+        if start <= 0:
+            continue
+        for number in range(start, max(start, end) + 1):
+            present.add(number)
+            if path:
+                paths.setdefault(number, path)
+
+    if max_episode <= 0:
+        max_episode = max(present or [0])
+    present = {n for n in present if 1 <= n <= max_episode}
+    missing = [n for n in range(1, max_episode + 1) if n not in present]
+    return {
+        "max_episode": max_episode,
+        "present": sorted(present),
+        "missing": missing,
+        "present_count": len(present),
+        "paths": paths,
+    }
+
+
 def _clean_item_title(title: str, season: int) -> tuple[str, int]:
     """追更清单里的剧名可能带“第二季”，统一剥掉，保证和下载文件能合并。"""
     m = _SEASON_RE.search(title)

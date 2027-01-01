@@ -14,19 +14,19 @@ from typing import Dict, Tuple
 from .evidence import ERROR_CLASSES, classify_error
 
 
-# 四类错误各一句人话；标题只描述“哪里坏了”，提示只给下一步动作。
+# 四类错误各一句人话；标题先说“是哪一类”，提示只给下一步动作。
 ERROR_COPY: Dict[str, Tuple[str, str]] = {
     "network": (
-        "连不上片源",
-        "本机到站点的网络、DNS 或安全连接没有建立，重试一次；多次失败可先跳过这个源。",
+        "网络连接失败",
+        "检查本机网络、DNS 或代理，再重试一次；多次失败可跳过这个源或换源。",
     ),
     "http": (
-        "片源返回了错误状态",
-        "请求已经到达站点，但站点返回 4xx/5xx；可能需要登录、被限流或站点自身故障，稍后重试或换源。",
+        "站点拒绝了请求",
+        "请求已到达站点但返回 4xx/5xx；401/403 先查登录或会话，429/5xx 等限流或站点恢复后再试。",
     ),
     "parse": (
-        "片源内容解析失败",
-        "页面或接口结构和预期对不上，可能站点改版或缺字段；重试一次，持续出现请检查片源。",
+        "站点可能改版",
+        "先重试一次；持续出现说明页面或接口结构变了，到片源页做体检，必要时更新适配器。",
     ),
     "dependency": (
         "本机缺少运行组件",
@@ -57,6 +57,21 @@ def humanize_error(error: object) -> ErrorInfo:
     error_class = _error_class(error)
     title, hint = ERROR_COPY[error_class]
     low = raw.lower()
+    # HTTP 这一类里，权限/限流/站点故障的下一步动作不同，先按状态码拆开；
+    # errorClass 仍保持 http，体检报告与界面分类口径不变。
+    if error_class == "http":
+        if re.search(r"\b(401|403)\b", low) or any(
+                k in low for k in ("forbidden", "unauthorized", "permission denied",
+                                   "access is denied", "登录", "会话过期", "无权限")):
+            title = "权限不足或登录失效"
+            hint = "站点拒绝访问：先检查登录态、Cookie 或会话是否过期，更新后重试；仍失败就换源。"
+        elif re.search(r"\b429\b", low) or "too many requests" in low or "rate limit" in low:
+            title = "站点限流"
+            hint = "请求太频繁：等限流窗口过去再重试，或先换一个源。"
+        elif re.search(r"\b5\d\d\b", low) or any(
+                k in low for k in ("bad gateway", "service unavailable", "gateway timeout")):
+            title = "站点暂时故障"
+            hint = "站点自身返回 5xx：稍后重试或换源；连续出现可到片源页做体检。"
     # 目标目录不可写 / 磁盘满不是站点问题，但也不能只说“缺组件”；
     # 保留 evidence 的四类 errorClass，界面额外给可执行的本地处置话术。
     if isinstance(error, PermissionError) or "permission denied" in low or \

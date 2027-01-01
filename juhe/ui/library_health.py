@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog,
 from .. import library_health as lh
 from ..net import human_size
 from .async_task import run_async
+from .file_ops import reveal_in_explorer
 from .theme import C
 from .widgets import ghost, primary
 
@@ -85,22 +86,24 @@ class LibraryHealthDialog(QDialog):
         bar.addStretch(1)
         root.addLayout(bar)
 
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["级别", "作品", "问题", "证据"])
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["级别", "作品", "问题", "证据", "文件"])
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setShowGrid(False)
         self.table.setWordWrap(True)
-        self.table.doubleClicked.connect(lambda _=None: self._open_folder())
+        self.table.doubleClicked.connect(lambda _=None: self._locate_file())
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.Fixed)
         header.setSectionResizeMode(1, QHeaderView.Fixed)
         header.setSectionResizeMode(2, QHeaderView.Stretch)
         header.setSectionResizeMode(3, QHeaderView.Fixed)
+        header.setSectionResizeMode(4, QHeaderView.Fixed)
         self.table.setColumnWidth(0, 70)
-        self.table.setColumnWidth(1, 220)
-        self.table.setColumnWidth(3, 300)
+        self.table.setColumnWidth(1, 210)
+        self.table.setColumnWidth(3, 260)
+        self.table.setColumnWidth(4, 200)
         root.addWidget(self.table, 1)
 
         self.empty = QLabel("未发现明显问题。")
@@ -110,10 +113,13 @@ class LibraryHealthDialog(QDialog):
         root.addWidget(self.empty)
 
         bottom = QHBoxLayout()
+        self.locate_btn = primary("定位文件")
+        self.locate_btn.clicked.connect(self._locate_file)
         self.open_btn = ghost("打开所在文件夹")
         self.open_btn.clicked.connect(self._open_folder)
         self.copy_btn = ghost("复制路径")
         self.copy_btn.clicked.connect(self._copy_path)
+        bottom.addWidget(self.locate_btn)
         bottom.addWidget(self.open_btn)
         bottom.addWidget(self.copy_btn)
         bottom.addStretch(1)
@@ -196,6 +202,13 @@ class LibraryHealthDialog(QDialog):
             evidence = QTableWidgetItem(str(issue.get("evidence") or ""))
             evidence.setToolTip(str(issue.get("path") or ""))
             self.table.setItem(r, 3, evidence)
+            file_path = str(issue.get("path") or "")
+            file_item = QTableWidgetItem(
+                os.path.basename(file_path) if file_path else "— 整剧集数缺口")
+            file_item.setToolTip(file_path or "该问题针对整部剧的集数连续性，没有单个文件")
+            if not file_path:
+                file_item.setForeground(QColor(C["text_mute"]))
+            self.table.setItem(r, 4, file_item)
         self.table.resizeRowsToContents()
         self.table.setVisible(bool(issues))
         self.empty.setVisible(not issues)
@@ -213,6 +226,14 @@ class LibraryHealthDialog(QDialog):
         item = self.table.item(rows[0].row(), 0)
         issue = item.data(Qt.UserRole) if item else None
         return str((issue or {}).get("path") or "") if isinstance(issue, dict) else ""
+
+    def _locate_file(self) -> None:
+        path = self._selected_path()
+        if not path:
+            self.note.setText("这个问题针对整部剧，没有单个文件可定位。")
+            return
+        if not reveal_in_explorer(path):
+            self.note.setText("文件不存在，或文件管理器无法定位；可先复制路径核对。")
 
     def _open_folder(self) -> None:
         path = self._selected_path()
@@ -284,13 +305,17 @@ class PassportDialog(QDialog):
         hdr.setSectionResizeMode(6, QHeaderView.Stretch)
         for i, w in ((0, 70), (1, 70), (2, 105), (3, 80), (4, 100), (5, 92)):
             self.table.setColumnWidth(i, w)
+        self.table.doubleClicked.connect(lambda _=None: self._locate_file())
         root.addWidget(self.table, 1)
 
         bottom = QHBoxLayout()
+        self.locate_btn = primary("定位文件")
+        self.locate_btn.clicked.connect(self._locate_file)
         self.open_btn = ghost("打开所在文件夹")
         self.open_btn.clicked.connect(self._open_folder)
         self.copy_btn = ghost("复制路径")
         self.copy_btn.clicked.connect(self._copy_path)
+        bottom.addWidget(self.locate_btn)
         bottom.addWidget(self.open_btn)
         bottom.addWidget(self.copy_btn)
         bottom.addStretch(1)
@@ -344,6 +369,7 @@ class PassportDialog(QDialog):
                 _fmt_bitrate(int(probe.get("bit_rate") or 0)) if ok else "—"))
             self.table.setItem(r, 5, QTableWidgetItem(human_size(float(item.get("size") or 0))))
             name = QTableWidgetItem(str(item.get("name") or os.path.basename(str(item.get("path") or ""))))
+            name.setData(Qt.UserRole, str(item.get("path") or ""))
             name.setToolTip(str(item.get("path") or ""))
             if not ok:
                 name.setForeground(QColor(C["err"]))
@@ -356,7 +382,17 @@ class PassportDialog(QDialog):
         if not rows:
             return ""
         item = self.table.item(rows[0].row(), 6)
-        return str(item.toolTip() or "") if item else ""
+        if not item:
+            return ""
+        path = item.data(Qt.UserRole)
+        if path:
+            return str(path)
+        return str(item.toolTip() or "").splitlines()[0] if item.toolTip() else ""
+
+    def _locate_file(self) -> None:
+        path = self._selected_path() or str(self.row.get("path") or "")
+        if path and not reveal_in_explorer(path):
+            self.state.setText("文件不存在，或文件管理器无法定位。")
 
     def _open_folder(self) -> None:
         path = self._selected_path() or str(self.row.get("path") or "")

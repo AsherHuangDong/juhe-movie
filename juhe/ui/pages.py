@@ -33,6 +33,7 @@ from . import images
 from .async_task import run_async
 from .error_view import ErrorDialog, incident, log_link_html
 from .layout import FlowWidget
+from .library_episodes import EpisodeOverviewDialog
 from .library_health import LibraryHealthDialog, PassportDialog
 from .theme import C
 from .widgets import (CoverLabel, DownloadProgressCell, ElidedLabel, PosterCard, SearchEdit,
@@ -47,6 +48,15 @@ def _card_item(raw: dict, source_id: str, source_name: str, kind: str = "") -> C
         cover=str(raw.get("cover") or ""), sub=str(raw.get("sub") or ""),
         source_id=source_id, source_name=source_name, kind=kind,
     )
+
+
+class _ClickableLabel(QLabel):
+    clicked = Signal()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)
 
 
 def _page_header(title: str, sub: str) -> Tuple[QWidget, QHBoxLayout]:
@@ -1784,8 +1794,11 @@ class LibraryPage(QWidget):
         self.count = QLabel("")
         self.count.setObjectName("Dim")
         hlay.addWidget(self.count)
-        self.health_hint = QLabel("")
+        self.health_hint = _ClickableLabel("")
         self.health_hint.setObjectName("Mute")
+        self.health_hint.setCursor(Qt.PointingHandCursor)
+        self.health_hint.setToolTip("打开片库健康中心，可一键定位到具体文件")
+        self.health_hint.clicked.connect(self._open_health)
         hlay.addWidget(self.health_hint)
         root.addWidget(head)
 
@@ -1802,13 +1815,17 @@ class LibraryPage(QWidget):
         tools.addWidget(self.filter)
         self.btn_play = primary("播放")
         self.btn_play.clicked.connect(self._play_selected)
+        self.btn_episodes = ghost("剧集总览")
+        self.btn_episodes.setToolTip("把选中作品的每一集集中展示，缺集一眼可见")
+        self.btn_episodes.clicked.connect(self._open_episodes)
         self.btn_refresh = ghost("刷新")
         self.btn_refresh.clicked.connect(self.reload)
         self.btn_health = ghost("片库健康")
         self.btn_health.clicked.connect(self._open_health)
         self.btn_updater = ghost("打开追更管家")
         self.btn_updater.clicked.connect(self._open_updater)
-        for w in (self.btn_play, self.btn_refresh, self.btn_health, self.btn_updater):
+        for w in (self.btn_play, self.btn_episodes, self.btn_refresh, self.btn_health,
+                  self.btn_updater):
             tools.addWidget(w)
         tools.addStretch(1)
         root.addLayout(tools)
@@ -1849,18 +1866,21 @@ class LibraryPage(QWidget):
         report = lib_health.load_last_report()
         summary = report.get("summary") if isinstance(report, dict) else {}
         if not summary:
-            self.health_hint.setText("健康：未体检")
+            self.health_hint.setText("健康：未体检 →")
+            self.health_hint.setToolTip("还没体检；点击打开片库健康中心，可定位到具体文件")
             self.health_hint.setStyleSheet(f"color:{C['text_mute']};")
             self.btn_health.setText("片库健康")
             return
         pending = int(summary.get("error") or 0) + int(summary.get("warn") or 0)
         if pending:
-            self.health_hint.setText(f"健康：{pending} 项待处理")
+            self.health_hint.setText(f"健康：{pending} 项待处理 →")
+            self.health_hint.setToolTip("点击打开问题列表；双击问题或点「定位文件」在资源管理器中选中文件")
             self.health_hint.setStyleSheet(f"color:{C['warn']};")
             self.btn_health.setText(f"片库健康 · {pending}")
         else:
             info = int(summary.get("info") or 0)
-            self.health_hint.setText("健康：正常" + (f" · {info} 条提示" if info else ""))
+            self.health_hint.setText("健康：正常" + (f" · {info} 条提示 →" if info else " →"))
+            self.health_hint.setToolTip("点击打开片库健康中心")
             self.health_hint.setStyleSheet(f"color:{C['ok']};")
             self.btn_health.setText("片库健康")
 
@@ -1872,6 +1892,15 @@ class LibraryPage(QWidget):
         row = self._selected_row()
         if row:
             PassportDialog(row, self).exec()
+
+    def _open_episodes(self, row=None) -> None:
+        row = row if isinstance(row, dict) else self._selected_row()
+        if not row:
+            self.toast.emit("先在片库里选中一部作品")
+            return
+        dlg = EpisodeOverviewDialog(row, self)
+        dlg.playRequested.connect(self.playFile.emit)
+        dlg.exec()
 
     def _local_aligned(self, row: dict, upto: int) -> bool:
         """本地 1..upto 是否连续；合并成片按整季处理。"""
@@ -1912,13 +1941,15 @@ class LibraryPage(QWidget):
         return "仅本地", C["text_mute"]
 
     def _on_cell_clicked(self, index) -> None:
-        """点状态列里的「本地领先」直接播放本地最新一集。"""
+        """点状态列：本地领先直接播最新集，缺集/落后打开剧集总览。"""
         if index.column() != 7 or not 0 <= index.row() < len(self.view):
             return
         row = self.view[index.row()]
         status, _ = self._status(row)
         if status.startswith("本地领先"):
             self._play_latest()
+        elif status == "缺集" or status.startswith("落后") or status == "已最新":
+            self._open_episodes(row)
 
     def _apply_filter(self) -> None:
         q = self.search.text().strip().lower()
@@ -1968,7 +1999,9 @@ class LibraryPage(QWidget):
             if status.startswith("本地领先"):
                 st.setToolTip("本地集数比片源最新还多；点击状态列播放本地最新一集。")
             elif status == "已最新":
-                st.setToolTip("本地 1..N 连续，且源最新不少于本地。")
+                st.setToolTip("本地 1..N 连续，且源最新不少于本地；点击查看剧集总览。")
+            elif status == "缺集" or status.startswith("落后"):
+                st.setToolTip("本地集数没有覆盖到源最新；点击状态列查看剧集总览，红色方块是缺集。")
             self.table.setItem(r, 7, st)
         total = sum(float(r.get("size") or 0) for r in self.view)
         self.count.setText(f"{len(self.view)} 部 · {human_size(total)}")
@@ -2069,6 +2102,7 @@ class LibraryPage(QWidget):
         menu = QMenu(self)
         act_play = menu.addAction("播放" + ("成片" if any(
             f.get("role") == "merged" for f in (row.get("files") or [])) else "最新集"))
+        act_episodes = menu.addAction("剧集总览")
         act_latest = menu.addAction("播放本地最新下载集")
         act_detail = menu.addAction("查看片源详情")
         act_passport = menu.addAction("内容护照")
@@ -2085,6 +2119,8 @@ class LibraryPage(QWidget):
         act = menu.exec(self.table.viewport().mapToGlobal(pos))
         if act == act_play:
             self._play_selected()
+        elif act == act_episodes:
+            self._open_episodes(row)
         elif act == act_latest:
             self._play_latest()
         elif act == act_detail:
