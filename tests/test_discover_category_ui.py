@@ -14,7 +14,7 @@ if ROOT not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from juhe.domain import CatalogPage, Source
+from juhe.domain import CatalogItem, CatalogPage, Section, Source
 
 
 class _FakeCatalog:
@@ -179,6 +179,27 @@ class DiscoverCategoryTest(unittest.TestCase):
         self.assertEqual(len(catalog.calls), before)
         self.assertIn("还没有片源", page.placeholder.text())
         self.assertFalse(page.search.isEnabled())
+
+    def test_same_source_different_versions_render_two_cards(self) -> None:
+        catalog = _FakeCatalog({
+            "other": [Source("o", "其他", "https://o.test", category="other")],
+        }, searchable={"other": True})
+        page = _page(catalog)
+        items = [
+            CatalogItem(title="同一部剧", url="https://o.test/a", sub="单集 · 2:12:18",
+                        source_id="o", source_name="其他"),
+            CatalogItem(title="同一部剧", url="https://o.test/a-uncensored",
+                        sub="無修正 · 单集 · 2:13:46",
+                        source_id="o", source_name="其他"),
+        ]
+        feed = CatalogPage(sections=[Section("全部作品", items)],
+                           source_total=1, source_ok=1, note="本页 2 部")
+        page._render(feed)
+        from juhe.ui.widgets import PosterCard
+
+        cards = page._work_flow.findChildren(PosterCard)
+        self.assertEqual(2, len(cards))
+        self.assertEqual({item.url for item in items}, {card.item.url for card in cards})
 
 
 if __name__ == "__main__":
