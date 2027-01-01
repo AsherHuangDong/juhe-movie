@@ -91,6 +91,22 @@ class WorkAggregateTest(unittest.TestCase):
         self.assertEqual({"a-censored", "a-uncensored"}, {x.url for x in items})
         self.assertTrue(all(x.source_count == 1 for x in items))
 
+    def test_same_source_same_url_duplicate_is_skipped_and_page_still_fills(self) -> None:
+        s1 = Source("a", "甲源", "https://a.test")
+        rows = [_item(f"作品{i}", f"u{i}", "a", "甲源") for i in range(24)]
+        # 站点推荐流把同一个详情页用另一个标题又推了一次。
+        rows.insert(1, _item("作品0 别名", "u0", "a", "甲源"))
+        rows += [_item(f"作品{i}", f"u{i}", "a", "甲源") for i in range(24, 30)]
+        a = _Adapter(s1, rows, pages=2)
+        stream = _WorkStream(_Service([(s1, a)]), "discover", "updated")
+        p1 = stream.get_page(1)
+        items = p1.sections[0].items
+        self.assertEqual(24, len(items))
+        self.assertEqual(24, len({x.url for x in items}))
+        self.assertEqual(1, sum(1 for x in items if x.url == "u0"))
+        self.assertIn("u23", {x.url for x in items})
+        self.assertNotIn("u23", {x.url for x in stream.get_page(2).sections[0].items})
+
     def test_stream_pages_do_not_repeat_works(self) -> None:
         s1 = Source("a", "甲源", "https://a.test")
         s2 = Source("b", "乙源", "https://b.test")

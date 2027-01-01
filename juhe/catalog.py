@@ -152,6 +152,9 @@ class _WorkStream:
         self.errors: List[Tuple[Source, str]] = []
         self.cards: Dict[str, CatalogItem] = {}
         self.seen: set[str] = set()
+        # 同一详情 URL 在站点推荐流里可能出现两次（标题略有差异）；
+        # 卡片身份必须按 URL 收敛，否则会出现“本页 24 部、实际只渲染 23 张”。
+        self._shown_idents: set[Tuple[str, str]] = set()
         # 预告先于正片到达时先挂起，等正片卡出现再吸附；不能自己先占一张卡。
         # 同一番号可能来自多个预告源，所以一个 key 对应一组素材。
         self.pending_previews: Dict[str, List[CatalogItem]] = {}
@@ -330,6 +333,10 @@ class _WorkStream:
             key = self._key(raw)
             if key in self.seen:
                 continue
+            ident = (str(raw.source_id or ""), str(raw.url or ""))
+            if ident in self._shown_idents:
+                continue
+            self._shown_idents.add(ident)
             self.seen.add(key)
             card = self._preview_only_card(raw)
             self.cards[key] = card
@@ -376,12 +383,19 @@ class _WorkStream:
                 else:
                     self._queue_preview(key, raw)
                 continue
+            # 同源同详情 URL 的重复条目只出一次卡；跳过时继续取下一部，
+            # 保证这一页仍然凑满 24 张不同作品的卡，而不是显示 23 部。
+            ident = (str(raw.source_id or ""), str(raw.url or ""))
+            if ident in self._shown_idents:
+                continue
             if key in self.seen:
+                self._shown_idents.add(ident)
                 old = self.cards.get(key)
                 if old is not None:
                     _merge_variants(old, raw)
                     self._apply_pending_previews(old, key)
                 continue
+            self._shown_idents.add(ident)
             self.seen.add(key)
             raw.variants = [raw]
             raw.extra.setdefault("_base_sub", str(raw.sub or ""))
