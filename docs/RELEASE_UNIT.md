@@ -13,10 +13,10 @@ Git 基线：tag `v4.4.9`（源码提交见 tag 指向）
 
 | 资产 | 路径 | 字节数 | SHA-256 |
 | --- | --- | ---: | --- |
-| 单文件主资产 | `release\juhe-movie-4.4.9-win64.exe` | 待 release workflow 构建后回填 | 待 release workflow 构建后回填 |
-| 主资产校验文件 | `release\juhe-movie-4.4.9-win64.exe.sha256` | 待回填 | — |
-| 便携目录版（可选） | `release\juhe-movie-4.4.9-win64.zip` | 待回填 | 待回填 |
-| 目录版校验文件 | `release\juhe-movie-4.4.9-win64.zip.sha256` | 待回填 | — |
+| 单文件主资产 | `release\juhe-movie-4.4.9-win64.exe` | 65,990,975 | `b632521b655e93713a243c9f5ccc84e239f9f15b4c77fb05ed9be3c25440b37f` |
+| 主资产校验文件 | `release\juhe-movie-4.4.9-win64.exe.sha256` | 94 | — |
+| 便携目录版（可选） | `release\juhe-movie-4.4.9-win64.zip` | 66,138,994 | `063a16462b40ffdf26636c19e3df4d0dc9c2e166440259a21b76cb0c44823ff4` |
+| 目录版校验文件 | `release\juhe-movie-4.4.9-win64.zip.sha256` | 94 | — |
 
 发布单元以 **exe + 同名 `.sha256`** 为主；zip 是便携目录版的补充资产，不替代单文件版验收。
 GitHub Release：<https://github.com/AsherHuangDong/juhe-movie/releases/tag/v4.4.9>
@@ -41,5 +41,7 @@ GitHub Release：<https://github.com/AsherHuangDong/juhe-movie/releases/tag/v4.4
 
 ## 6. Release 记录
 
-- 构建来源：tag `v4.4.9` 的 Release workflow。
-- Release URL、资产名、字节数、SHA256、构建时间见发布后回填。
+- 构建来源：tag `v4.4.9`（`408c679`）的 Release workflow（run 53187063037）。
+- 构建时间：2027-01-02 03:21:12 ~ 03:25:23（UTC+8，耗时 4 分 11 秒）；发布时间 03:25:18（UTC+8）。
+- Release URL：<https://github.com/AsherHuangDong/juhe-movie/releases/tag/v4.4.9>
+- 资产：`juhe-movie-4.4.9-win64.exe`（65,990,975 B，SHA-256 `b632521b655e93713a243c9f5ccc84e239f9f15b4c77fb05ed9be3c25440b37f`）、`juhe-movie-4.4.9-win64.zip`（66,138,994 B，SHA-256 `063a16462b40ffdf26636c19e3df4d0dc9c2e166440259a21b76cb0c44823ff4`），两个 `.sha256` 均为 94 B，内容与上述摘要逐字一致。
