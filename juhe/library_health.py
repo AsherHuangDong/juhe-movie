@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import csv
 import json
 import os
 import re
@@ -453,6 +454,61 @@ def scan_library_health(rows: List[dict], cache: Optional[HealthCache] = None,
 def load_last_report() -> dict:
     cache = HealthCache()
     return cache.load_last_report()
+
+
+_EXPORT_COLUMNS = ("级别", "作品", "季", "集", "问题类型", "问题", "证据", "文件路径")
+
+
+def issue_export_rows(issues: List[dict]) -> List[dict]:
+    """把内部问题对象摊平成适合 CSV/JSON 自查的字段。"""
+    rows: List[dict] = []
+    for issue in issues:
+        episode = _int(issue.get("episode"))
+        rows.append({
+            "级别": _SEV_TEXT.get(str(issue.get("severity") or ""), str(issue.get("severity") or "")),
+            "作品": str(issue.get("title") or ""),
+            "季": _int(issue.get("season"), 1),
+            "集": episode or "",
+            "问题类型": str(issue.get("kind") or ""),
+            "问题": str(issue.get("message") or ""),
+            "证据": str(issue.get("evidence") or ""),
+            "文件路径": str(issue.get("path") or ""),
+        })
+    return rows
+
+
+def export_issues(path: str, issues: List[dict], report: Optional[dict] = None) -> str:
+    """把当前筛选的问题写到 CSV（UTF-8 BOM）或 JSON；只写用户指定文件。"""
+    suffix = os.path.splitext(path)[1].lower()
+    if suffix not in (".csv", ".json"):
+        raise ValueError("导出格式只支持 .csv 或 .json")
+    clean = [dict(x) for x in (issues or []) if isinstance(x, dict)]
+    tmp = path + ".tmp"
+    try:
+        if suffix == ".csv":
+            with open(tmp, "w", encoding="utf-8-sig", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=list(_EXPORT_COLUMNS))
+                writer.writeheader()
+                writer.writerows(issue_export_rows(clean))
+        else:
+            meta = dict(report or {})
+            payload = {
+                "generated_at": str(meta.get("generated_at") or ""),
+                "exported_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "summary": meta.get("summary") or {},
+                "exported_count": len(clean),
+                "issues": clean,
+            }
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    return path
 
 
 def severity_text(severity: str) -> str:

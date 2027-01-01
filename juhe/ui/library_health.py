@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime
 from typing import Dict, List, Optional
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QGuiApplication
-from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog,
+from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QFileDialog,
                                QHBoxLayout, QHeaderView, QLabel,
                                QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .. import library_health as lh
+from ..config import DATA_DIR
 from ..net import human_size
 from .async_task import run_async
 from .file_ops import reveal_in_explorer
@@ -122,6 +124,11 @@ class LibraryHealthDialog(QDialog):
         bottom.addWidget(self.locate_btn)
         bottom.addWidget(self.open_btn)
         bottom.addWidget(self.copy_btn)
+        self.export_btn = ghost("导出清单")
+        self.export_btn.setToolTip("把当前筛选下的体检问题导出为 CSV 或 JSON")
+        self.export_btn.clicked.connect(self._export_issues)
+        self.export_btn.setEnabled(False)
+        bottom.addWidget(self.export_btn)
         bottom.addStretch(1)
         close = primary("关闭")
         close.clicked.connect(self.accept)
@@ -212,6 +219,7 @@ class LibraryHealthDialog(QDialog):
         self.table.resizeRowsToContents()
         self.table.setVisible(bool(issues))
         self.empty.setVisible(not issues)
+        self.export_btn.setEnabled(bool(issues))
         if not issues:
             mode = self.filter.currentText()
             if mode == "全部" and not (self.report.get("issues") or []):
@@ -234,6 +242,31 @@ class LibraryHealthDialog(QDialog):
             return
         if not reveal_in_explorer(path):
             self.note.setText("文件不存在，或文件管理器无法定位；可先复制路径核对。")
+
+    def _export_issues(self) -> None:
+        issues = self._filtered_issues()
+        if not issues:
+            self.note.setText("当前筛选下没有问题可导出。")
+            return
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        default = os.path.join(DATA_DIR, f"juhe-library-health-{stamp}.csv")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出片库体检清单", default,
+            "CSV 清单 (*.csv);;JSON 清单 (*.json)")
+        if not path:
+            return
+        if not os.path.splitext(path)[1]:
+            path += ".csv"
+        if os.path.splitext(path)[1].lower() not in (".csv", ".json"):
+            self.note.setText("导出格式只支持 CSV 或 JSON。")
+            return
+        try:
+            lh.export_issues(path, issues, self.report)
+        except (OSError, ValueError) as exc:
+            self.note.setText(f"导出失败：{exc}")
+            return
+        self.note.setText(f"已导出 {len(issues)} 项：{os.path.basename(path)}")
+        self.note.setToolTip(path)
 
     def _open_folder(self) -> None:
         path = self._selected_path()
