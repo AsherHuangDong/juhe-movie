@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import html as html_lib
+import json
 import re
 import time
 from typing import Dict, List, Optional, Tuple
@@ -151,6 +152,79 @@ def _hls_urls(page: str) -> List[str]:
             out.append(url)
     out.sort(key=lambda u: 0 if "media.javtrailers.com" in u else 1)
     return out
+
+
+def _nuxt_data(page: str) -> List[object]:
+    """读取 Nuxt SSR 的 ``__NUXT_DATA__``，用于新版详情页的 trailer 字段。
+
+    新版站点不再把 free preview 的 m3u8 写进首屏 HTML，而是把视频信息
+    序列化在 ``<script id="__NUXT_DATA__">`` 里；``trailer`` 的值是数组下标，
+    需要用同一个数组解引用。解析失败只返回空列表，不影响老版 m3u8 路径。
+    """
+    match = re.search(
+        r'<script\b[^>]*id\s*=\s*["\']__NUXT_DATA__["\'][^>]*>(.*?)</script>',
+        page or "", re.S | re.I,
+    )
+    if not match:
+        return []
+    try:
+        data = json.loads(match.group(1))
+    except (TypeError, ValueError):
+        return []
+    return data if isinstance(data, list) else []
+
+
+def _deref(data: List[object], value: object, depth: int = 0) -> object:
+    """解开 devalue 的下标引用；限制深度，避免坏页面造成死循环。"""
+    while isinstance(value, int) and not isinstance(value, bool) and depth < 6:
+        if value < 0 or value >= len(data):
+            return None
+        value = data[value]
+        depth += 1
+    return value
+
+
+def _trailer_urls(page: str, page_url: str = "") -> List[str]:
+    """新版详情页的官方 trailer 直链（mp4）。
+
+    页面主视频对象同时带 ``contentId`` 和 ``trailer``；这里优先用详情 URL
+    的 slug 匹配 ``contentId``，只认本作对象，避免把相关推荐或广告的 mp4
+    当成本作预告。没有 slug 时才退回“任意带 trailer 的视频对象”。
+    主视频优先走 ``media.javtrailers.com``，没有再用 dmm 的备用直链。
+    """
+    data = _nuxt_data(page)
+    try:
+        slug = (urlsplit(page_url).path.rstrip("/").rsplit("/", 1)[-1] or "").lower()
+    except Exception:  # noqa: BLE001
+        slug = ""
+    out: List[str] = []
+    for entry in data:
+        if not isinstance(entry, dict) or "trailer" not in entry:
+            continue
+        content_id = str(_deref(data, entry.get("contentId")) or "").strip().lower()
+        if slug:
+            if not content_id or content_id != slug:
+                continue
+        elif "contentId" not in entry and "dvdId" not in entry:
+            continue
+        for key in ("trailer", "trailerG"):
+            value = _deref(data, entry.get(key))
+            if not isinstance(value, str):
+                continue
+            url = html_lib.unescape(value).replace("\\/", "/").strip()
+            if ".mp4" not in url.lower() and ".m3u8" not in url.lower():
+                continue
+            try:
+                host = (urlsplit(url).hostname or "").lower()
+            except Exception:  # noqa: BLE001
+                continue
+            if not any(host == suffix or host.endswith("." + suffix) for suffix in ALLOWED_MEDIA_HOSTS):
+                continue
+            if url not in out:
+                out.append(url)
+    out.sort(key=lambda u: 0 if "media.javtrailers.com" in u else 1)
+    return out
+
 
 
 def _parse_cards(page: str, page_url: str, limit: int = 24) -> List[dict]:
@@ -309,6 +383,25 @@ class JavTrailersAdapter(Adapter):
             return rows, rows[0]["url"]
         return [{"url": master, "quality": "", "name": "自动"}], master
 
+    def _media(self, page: str, page_url: str = "") -> Tuple[str, List[dict], str]:
+        """先找旧版 HLS free preview，再找新版 Nuxt 的官方 trailer mp4。
+
+        新版站点把播放器改成 Nuxt 客户端挂载，首屏 HTML 里没有 m3u8，
+        但 ``__NUXT_DATA__`` 的 ``trailer`` 字段仍是真实可播的 mp4。
+        两条都拿不到才认为该作品没有公开预告。
+        """
+        try:
+            rows, child = self._hls(page)
+            return "hls", rows, child
+        except RuntimeError as exc:
+            if NO_PREVIEW_ERROR not in str(exc):
+                raise
+        trailers = _trailer_urls(page, page_url)
+        if not trailers:
+            raise RuntimeError(NO_PREVIEW_ERROR)
+        rows = [{"url": url, "quality": "", "name": "官方预告"} for url in trailers]
+        return "direct", rows, rows[0]["url"]
+
     def _preview_duration_ms(self, child_url: str) -> int:
         try:
             text = self._get(child_url, referer=ORIGIN + "/", playlist=True)
@@ -328,15 +421,15 @@ class JavTrailersAdapter(Adapter):
         desc = _meta(page, "og:description") or _meta(page, "description")
         work_ms = _work_duration(page)
         try:
-            rows, child = self._hls(page)
+            media_kind, rows, child = self._media(page, page_url)
         except RuntimeError as exc:
-            # 站点有些作品（VR/8K 常见）没有公开 free preview。详情页本身
-            # 仍然有效，不能把这种情况抛成“加载失败”；返回一个明确标记
-            # 暂无预告的 preview-only 详情，界面据此展示说明而不是错误。
+            # 站点有些作品（VR/8K 常见）既没有旧版 free preview，也没有新版
+            # `__NUXT_DATA__.trailer`。详情页本身仍然有效，不能把这种情况
+            # 抛成“加载失败”；返回明确标记暂无预告的 preview-only 详情。
             if NO_PREVIEW_ERROR not in str(exc):
                 raise
-            rows, child = [], ""
-        preview_ms = self._preview_duration_ms(child) if child else 0
+            media_kind, rows, child = "", [], ""
+        preview_ms = self._preview_duration_ms(child) if media_kind == "hls" and child else 0
         meta = "预告"
         if work_ms:
             meta += f" · 正片 {_clock(work_ms)}"
@@ -349,13 +442,15 @@ class JavTrailersAdapter(Adapter):
                 title=title, url=page_url, source_id=self.source.id,
                 source_name=self.source.name, kind=self.kind, cover=cover,
                 duration_ms=preview_ms, desc=desc, product_code=code,
-                note=f"javtrailers free preview · {rows[0].get('name') or '线路'}",
+                note=(f"javtrailers 官方预告 · {rows[0].get('name') or '线路'}"
+                      if media_kind == "direct" else
+                      f"javtrailers free preview · {rows[0].get('name') or '线路'}"),
             )
             previews = [asset]
             note = asset.note
         else:
             meta += " · 暂无公开预告"
-            note = "该作品没有公开 free preview"
+            note = "该作品没有公开预告"
         return TitleDetail(
             title=title, cover=cover, desc=desc, meta=meta,
             source_id=self.source.id, source_name=self.source.name, kind=self.kind,
@@ -375,11 +470,12 @@ class JavTrailersAdapter(Adapter):
             return hit[1]
         page_url = urljoin(ORIGIN + "/", episode.url)
         page = self._get(page_url, referer=ORIGIN + "/")
-        rows, child = self._hls(page)
+        media_kind, rows, child = self._media(page, page_url)
         chosen = rows[min(max(0, int(line or 0)), len(rows) - 1)]
         spec = PlaySpec(
-            kind="hls", url=child, headers=self._headers(page_url),
-            quality=str(chosen.get("quality") or ""), note="javtrailers free preview",
+            kind=media_kind, url=child, headers=self._headers(page_url),
+            quality=str(chosen.get("quality") or ""),
+            note=("javtrailers 官方预告" if media_kind == "direct" else "javtrailers free preview"),
             lines=[{"name": str(row.get("name") or "线路"), "url": str(row.get("url") or "")}
                    for row in rows],
             title=str(episode.name or "预告"),

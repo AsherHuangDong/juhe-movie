@@ -12,10 +12,10 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from juhe.content import ContentStore, product_code
-from juhe.domain import PreviewAsset, Source, TitleDetail
+from juhe.domain import Episode, PreviewAsset, Source, TitleDetail
 from juhe.sites.modules.javtrailers import (JavTrailersAdapter, _last_page,
                                            _parse_cards, _page_title,
-                                           _work_duration)
+                                           _trailer_urls, _work_duration)
 
 
 HTML = """
@@ -41,6 +41,24 @@ DETAIL_WITHOUT_PREVIEW = """
 <html><head><title>GOJI-124 No public preview Jav Streaming Online - JavTrailers.com</title>
 <meta property="og:image" content="https://cdn.test/goji124.jpg" /></head>
 <body><div>GOJI-124 No public preview</div></body></html>
+"""
+
+DETAIL_WITH_NUXT_TRAILER = """
+<html><head><title>URVRSP-674 Harem Family Jav Streaming Online - JavTrailers.com</title>
+<meta property="og:image" content="https://cdn.test/urvrsp674.jpg" />
+<meta property="og:description" content="URVRSP-674 Harem Family" /></head>
+<body>
+<script type="application/json" id="__NUXT_DATA__">[
+  {"contentId":5,"dvdId":6,"duration":"PT05H14M00S","trailer":1,"trailerG":2},
+  "https://media.javtrailers.com/vrsample/u/urv/urvrsp00674/urvrsp00674vrlite.mp4",
+  null,
+  {"contentId":7,"trailer":4},
+  "https://media.javtrailers.com/vrsample/o/oth/other00001.mp4",
+  "urvrsp00674",
+  "URVRSP-674",
+  "other00001"
+]</script>
+</body></html>
 """
 
 
@@ -79,7 +97,27 @@ class PreviewAdapterTest(unittest.TestCase):
         self.assertEqual([], detail.previews)
         self.assertEqual("GOJI-124", detail.product_code)
         self.assertIn("暂无公开预告", detail.meta)
-        self.assertIn("没有公开 free preview", detail.note)
+        self.assertIn("该作品没有公开预告", detail.note)
+
+    def test_nuxt_trailer_is_read_as_official_preview(self) -> None:
+        page_url = "https://javtrailers.com/video/urvrsp00674"
+        self.assertEqual(
+            ["https://media.javtrailers.com/vrsample/u/urv/urvrsp00674/urvrsp00674vrlite.mp4"],
+            _trailer_urls(DETAIL_WITH_NUXT_TRAILER, page_url),
+        )
+        source = Source("javtrailers-com", "javtrailers", "https://javtrailers.com",
+                        kind="javtrailers", category="other")
+        adapter = JavTrailersAdapter(source)
+        adapter._get = lambda url, referer="", playlist=False: DETAIL_WITH_NUXT_TRAILER
+        detail = adapter.detail(page_url)
+        self.assertEqual(1, len(detail.previews))
+        self.assertNotIn("暂无公开预告", detail.meta)
+        self.assertIn("官方预告", detail.note)
+        self.assertEqual(0, detail.previews[0].duration_ms)
+        spec = adapter.resolve(Episode(0, "预告", page_url, role="preview"))
+        self.assertEqual("direct", spec.kind)
+        self.assertIn("urvrsp00674vrlite.mp4", spec.url)
+        self.assertIn("官方预告", spec.note)
 
     def test_preview_asset_is_persisted_without_creating_second_work(self) -> None:
         db = os.path.join(tempfile.mkdtemp(prefix="juhe-preview-"), "content.db")
