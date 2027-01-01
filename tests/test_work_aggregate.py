@@ -198,6 +198,26 @@ class WorkAggregateTest(unittest.TestCase):
         self.assertEqual(1, len(feed.sections[0].items))
         self.assertEqual("SNOS-377 正片", feed.sections[0].items[0].title)
 
+    def test_preview_feed_shows_last_source_cards_and_real_pages(self) -> None:
+        s2 = Source("javtrailers-com", "预告源", "https://j.test",
+                    category="other")
+        rows = [_item(f"TEST-{i} Trailer", f"j{i}", "javtrailers-com", "预告源",
+                      0, "preview", f"TEST-{i}", "2:00:00",
+                      cover=f"https://j.test/j{i}.webp") for i in range(1, 51)]
+        b = _Adapter(s2, rows, pages=3, asset_role="preview")
+        stream = _WorkStream(_Service([(s2, b)]), "discover", "updated",
+                             category="other", feed_source="javtrailers-com")
+        p1 = stream.get_page(1)
+        p2 = stream.get_page(2)
+        self.assertEqual(24, len(p1.sections[0].items))
+        self.assertEqual(24, len(p2.sections[0].items))
+        self.assertEqual(3, p1.pages)
+        self.assertTrue(all(x.preview_only for x in p1.sections[0].items))
+        self.assertEqual("javtrailers-com", p1.sections[0].items[0].cover_source_id)
+        self.assertFalse(
+            {x.url for x in p1.sections[0].items} & {x.url for x in p2.sections[0].items})
+        self.assertIn("预告源 首页", p1.note)
+
     def test_product_code_aliases_cover_leading_digit(self) -> None:
         self.assertEqual("DLDSS-670", product_code("DLDSS-670 Company Trip"))
         self.assertEqual("DLDSS-670", product_code('"1DLDSS-670" Company Trip'))

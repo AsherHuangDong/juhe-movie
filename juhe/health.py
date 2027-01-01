@@ -182,15 +182,19 @@ def probe_source(source: Source, deep: bool = False) -> dict:
         return row
 
     first_item = None
+    home_items = []
     episodes = []
+    preview_asset = None
     play_spec = None
+    preview_source = str(getattr(adapter, "asset_role", "") or "") == "preview"
 
     if getattr(adapter, "supports_discover", True):
         def homepage() -> dict:
             page = adapter.discover("updated", 1)
             items = [item for sec in (page.sections or []) for item in (sec.items or [])]
-            nonlocal first_item
+            nonlocal first_item, home_items
             first_item = items[0] if items else None
+            home_items = items
             row["items"] = len(items)
             if not items:
                 raise RuntimeError("目录为空")
@@ -233,7 +237,44 @@ def probe_source(source: Source, deep: bool = False) -> dict:
         stages["search"] = {"ok": True, "ms": 0, "error": "",
                             "skipped": True, "note": "该片源不提供搜索"}
 
-    if first_item is not None:
+    if first_item is not None and preview_source:
+        def detail() -> dict:
+            """预告源没有选集，详情阶段按“能拿到公开预告”判定。
+
+            站点头几部作品不一定有 free preview（VR/8K 常见），所以抽查
+            前 6 条，命中一条就算详情能力正常；把“部分作品无预告”如实
+            写进分项，而不是把整个片源标成“部分不可用”。
+            """
+            nonlocal episodes, preview_asset
+            episodes = []
+            row["episodes"] = 0
+            candidates = list(home_items[:6]) or [first_item]
+            seen = 0
+            without_preview = 0
+            last_error = None
+            for item in candidates:
+                try:
+                    detail_obj = adapter.detail(item.url)
+                except Exception as exc:  # noqa: BLE001
+                    last_error = exc
+                    without_preview += 1
+                    continue
+                seen += 1
+                assets = list(getattr(detail_obj, "previews", []) or [])
+                if not assets:
+                    without_preview += 1
+                    continue
+                preview_asset = assets[0]
+                row["previews"] = len(assets)
+                return {"previews": len(assets), "checked": len(candidates),
+                        "without_preview": without_preview}
+            if last_error is not None and seen == 0:
+                raise last_error
+            raise RuntimeError(
+                f"详情没有公开预告（抽查 {len(candidates)} 条，{without_preview} 条无 free preview）")
+
+        _run_stage(stages, "detail", detail)
+    elif first_item is not None:
         def detail() -> dict:
             detail_obj = adapter.detail(first_item.url)
             eps = detail_obj.all_episodes
@@ -250,13 +291,20 @@ def probe_source(source: Source, deep: bool = False) -> dict:
                             "skipped": True,
                             "note": "没有目录条目可查详情"}
 
-    if deep and episodes:
+    if deep and (episodes or preview_asset is not None):
         def resolve() -> dict:
             nonlocal play_spec
-            play_spec = adapter.resolve(episodes[0])
+            if preview_asset is not None:
+                from .domain import Episode
+                target = Episode(index=1, name=str(preview_asset.title or "预告"),
+                                 url=str(preview_asset.url or ""), role="preview")
+            else:
+                target = episodes[0]
+            play_spec = adapter.resolve(target)
             if not getattr(play_spec, "url", ""):
                 raise RuntimeError("解析结果没有播放地址")
-            return {"episode": episodes[0].index, "kind": play_spec.kind}
+            return {"episode": target.index, "kind": play_spec.kind,
+                    "role": "preview" if preview_asset is not None else "feature"}
 
         _run_stage(stages, "resolve", resolve)
     elif deep:
@@ -272,7 +320,7 @@ def probe_source(source: Source, deep: bool = False) -> dict:
 
         _run_stage(stages, "download", download)
     elif deep:
-        reason = "播放解析失败，未验证下载" if episodes else "没有可下载的集"
+        reason = "播放解析失败，未验证下载" if (episodes or preview_asset is not None) else "没有可下载的集"
         stages["download"] = {"ok": True, "ms": 0, "error": "",
                               "skipped": True, "note": reason}
     else:
@@ -406,6 +454,8 @@ def health_tip(row: dict) -> str:
         f"条目：{row.get('items', 0)} · 集数：{row.get('episodes', 0)}",
         f"能力：{'/'.join(caps) or '未知'}",
     ]
+    if row.get("previews"):
+        lines.insert(2, f"预告：{int(row.get('previews') or 0)} 条")
     if stages:
         lines.append("分项：")
         for name in ("homepage", "search", "cover", "detail", "resolve", "download"):
@@ -420,8 +470,12 @@ def health_tip(row: dict) -> str:
                 bits = [f"{int(info.get('ms') or 0)}ms"]
                 if info.get("items") is not None:
                     bits.append(f"{info.get('items')} 条")
+                if info.get("previews") is not None:
+                    bits.append(f"{info.get('previews')} 条预告")
                 if info.get("episodes") is not None:
                     bits.append(f"{info.get('episodes')} 集")
+                if info.get("without_preview"):
+                    bits.append(f"{info.get('without_preview')} 条无公开预告")
                 lines.append(f"- {label}：正常（{'，'.join(bits)}）")
             else:
                 lines.append(f"- {label}：失败（{str(info.get('error') or '')[:160]}）")

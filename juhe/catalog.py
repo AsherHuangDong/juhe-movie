@@ -119,17 +119,30 @@ class _WorkStream:
 
     def __init__(self, service: "CatalogService", mode: str, query: str,
                  exclude: Optional[List[str]] = None,
-                 category: Optional[str] = None) -> None:
+                 category: Optional[str] = None,
+                 feed_source: Optional[str] = None) -> None:
         self.service = service
         self.mode = mode
         self.query = query
         self.category = normalize_category(category) if category is not None else None
         # 「全部」只是不过滤源；不能拿 "all" 去和片源 category 比较。
         self.source_category = None if self.category == ALL else self.category
+        self.feed_source = str(feed_source or "")
         self.sources = [s for s in service.active()
                         if (not exclude or s.id not in set(exclude))
+                        and (not self.feed_source or s.id == self.feed_source)
                         and (self.source_category is None
                              or normalize_category(getattr(s, "category", "")) == self.source_category)]
+        # 预告源单独作为首页推荐流时，它的条目就是作品卡（“仅预告”），
+        # 不能再等正片出现才露出来；普通多源发现仍按番号吸附到正片。
+        self.preview_feed = False
+        if self.feed_source and len(self.sources) == 1:
+            try:
+                self.preview_feed = str(
+                    getattr(service._adapter(self.sources[0].id), "asset_role", "")
+                ) == "preview"
+            except Exception:  # noqa: BLE001
+                self.preview_feed = False
         self.buffers: Dict[str, List[CatalogItem]] = {s.id: [] for s in self.sources}
         self.next_page: Dict[str, int] = {s.id: 1 for s in self.sources}
         self.pages: Dict[str, int] = {s.id: 1 for s in self.sources}
@@ -181,7 +194,7 @@ class _WorkStream:
         已经渲染完了预告才到，角标和竖版封面就会漏在后面的页。这里把预告
         源当作“索引源”预取，正片无论出现在第几页都能按番号吸附。
         """
-        if self._previews_primed:
+        if self._previews_primed or self.preview_feed:
             return
         self._previews_primed = True
         query_code = product_code(self.query) if self.mode == "search" else ""
@@ -291,7 +304,8 @@ class _WorkStream:
         total = 0
         for src in self.sources:
             try:
-                if str(getattr(self.service._adapter(src.id), "asset_role", "")) == "preview":
+                if not self.preview_feed and str(
+                        getattr(self.service._adapter(src.id), "asset_role", "")) == "preview":
                     continue
             except Exception:  # noqa: BLE001
                 pass
@@ -302,7 +316,43 @@ class _WorkStream:
             return 1
         return max(1, int(math.ceil(total / float(self.PAGE_SIZE))))
 
+    def _build_preview_feed(self) -> List[CatalogItem]:
+        """预告源独立推荐流：每条预告就是一张“仅预告”卡，仍按番号去重。"""
+        cards: List[CatalogItem] = []
+        while len(cards) < self.PAGE_SIZE:
+            raw = self._next_raw()
+            if raw is None:
+                self._finished = True
+                break
+            if raw.asset_role != "preview":
+                continue
+            key = self._key(raw)
+            if key in self.seen:
+                continue
+            self.seen.add(key)
+            card = self._preview_only_card(raw)
+            self.cards[key] = card
+            cards.append(card)
+        return cards
+
     def _build_page(self, page_no: int) -> CatalogPage:
+        if self.preview_feed:
+            cards = self._build_preview_feed()
+            if self._finished:
+                pages = max(1, page_no if cards else page_no - 1)
+            else:
+                pages = max(page_no, self._estimated_pages())
+            note = f"本页 {len(cards)} 部 · 来自 1 个片源"
+            if cards and self.sources:
+                note = f"{self.sources[0].name} 首页 · 第 {page_no} 页 · 本页 {len(cards)} 部"
+            return CatalogPage(
+                sections=[Section("全部作品", cards)] if cards else [],
+                pages=max(1, pages), page=page_no, note=note,
+                total_count=None, aggregated=True,
+                source_total=len(self.sources),
+                source_ok=0 if self.errors else len(self.sources),
+                errors=list(self.errors),
+            )
         self._prime_previews()
         cards: List[CatalogItem] = []
         while len(cards) < self.PAGE_SIZE:
@@ -399,7 +449,7 @@ class CatalogService:
         self._adapters: Dict[str, object] = {}
         self._sources_revision: Optional[Tuple[int, int, str]] = None
         self._resolve_locks: Dict[str, threading.Lock] = {}
-        self._streams: "OrderedDict[Tuple[str, str, Tuple[str, ...], Optional[str]], _WorkStream]" = OrderedDict()
+        self._streams: "OrderedDict[Tuple[str, str, Tuple[str, ...], Optional[str], str], _WorkStream]" = OrderedDict()
         self.refresh()
 
     def refresh(self) -> None:
@@ -527,13 +577,16 @@ class CatalogService:
         return assets
 
     def _stream_for(self, mode: str, query: str, exclude: Optional[List[str]],
-                    category: Optional[str] = None) -> _WorkStream:
+                    category: Optional[str] = None,
+                    feed_source: Optional[str] = None) -> _WorkStream:
         category = normalize_category(category) if category is not None else None
-        key = (mode, str(query), tuple(sorted(exclude or [])), category)
+        key = (mode, str(query), tuple(sorted(exclude or [])), category,
+               str(feed_source or ""))
         with self._agg_lock:
             stream = self._streams.get(key)
             if stream is None:
-                stream = _WorkStream(self, mode, str(query), exclude, category)
+                stream = _WorkStream(self, mode, str(query), exclude, category,
+                                     feed_source=feed_source)
                 self._streams[key] = stream
                 while len(self._streams) > 12:
                     self._streams.popitem(last=False)
@@ -543,12 +596,32 @@ class CatalogService:
 
     def discover_works(self, sort: str = "updated", page: int = 1,
                        exclude: Optional[List[str]] = None,
-                       category: Optional[str] = None) -> CatalogPage:
-        """发现页：按作品聚合，一页最多 24 部，不按片源拆成多份片单。"""
+                       category: Optional[str] = None,
+                       feed_source: Optional[str] = None) -> CatalogPage:
+        """发现页：按作品聚合，一页最多 24 部，不按片源拆成多份片单。
+
+        ``feed_source`` 用于「其他」这类以最后一个片源为准的首页推荐流；
+        传入后只读该源，并支持它自己的真实页码。
+        """
         self.refresh_if_changed()
-        stream = self._stream_for("discover", sort, exclude, category)
+        stream = self._stream_for("discover", sort, exclude, category,
+                                  feed_source=feed_source)
         with self._agg_lock:
             return stream.get_page(page)
+
+    def source_asset_role(self, source_id: str) -> str:
+        """片源适配器的资产角色：feature=正片源，preview=预告源。"""
+        try:
+            return str(getattr(self._adapter(source_id), "asset_role", "") or "")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def revision(self) -> str:
+        """当前片源配置内容版本；供界面在外部改 jy_sources.json 后清缓存。"""
+        self.refresh_if_changed()
+        with self._lock:
+            raw = self._sources_revision or ()
+        return ":".join(str(x) for x in raw)
 
     def search_works(self, keyword: str, page: int = 1,
                      exclude: Optional[List[str]] = None,

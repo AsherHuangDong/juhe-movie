@@ -214,7 +214,8 @@ class DiscoverPage(QWidget):
         self._keywords_by_category: Dict[str, str] = {k: "" for k in VIEW_CATEGORY_ORDER}
         self._groups: List[QWidget] = []
         self._continue_rows: List[QWidget] = []
-        self._discover_cache: "OrderedDict[Tuple[str, str, int], object]" = OrderedDict()
+        self._discover_cache: "OrderedDict[Tuple[str, str, int, str], object]" = OrderedDict()
+        self._sources_rev: Optional[str] = None
         self._req_seq = 0
         self._skipped_sources: set[str] = set()
         self._work_flow = None
@@ -398,6 +399,46 @@ class DiscoverPage(QWidget):
         except Exception:  # noqa: BLE001
             return True
 
+    def _home_feed_source(self) -> Optional[str]:
+        """「其他」等分类的最后一个片源若是预告源，就让它成为首页推荐流。
+
+        预告源没有正片选集，混进多源聚合时只会被挂到命中番号的正片上；
+        当它是该分类最后新增的片源时，用户希望首页直接看到它，而不是
+        回放旧片源的推荐。只对非「全部」分类生效，搜索仍走多源聚合。
+        """
+        if self.category == "all" or self.keyword:
+            return None
+        sources = self._category_sources() or []
+        if not sources:
+            return None
+        last = sources[-1]
+        role_fn = getattr(self.catalog, "source_asset_role", None)
+        if not callable(role_fn):
+            return None
+        try:
+            if str(role_fn(last.id) or "") == "preview":
+                return str(last.id)
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
+    def _sync_sources_revision(self) -> None:
+        """外部直接改 jy_sources.json 后，界面缓存也必须失效。"""
+        fn = getattr(self.catalog, "revision", None)
+        if not callable(fn):
+            return
+        try:
+            rev = str(fn() or "")
+        except Exception:  # noqa: BLE001
+            return
+        if self._sources_rev is not None and rev != self._sources_rev:
+            self._discover_cache.clear()
+            self._skipped_sources.clear()
+            invalidate = getattr(self.catalog, "invalidate_works", None)
+            if callable(invalidate):
+                invalidate()
+        self._sources_rev = rev
+
     def _apply_search_state(self) -> None:
         sources = self._category_sources()
         has_sources = True if sources is None else bool(sources)
@@ -436,6 +477,7 @@ class DiscoverPage(QWidget):
         self._apply_search_state()
 
         sources = self._category_sources()
+        self._sync_sources_revision()
         if sources is not None and not sources:
             hint = ("还没有启用任何片源，去「片源」页启用或新增"
                     if self.category == "all"
@@ -446,9 +488,11 @@ class DiscoverPage(QWidget):
             self._show_category_placeholder("该分类暂不支持站内搜索，可翻页浏览")
             return
 
+        feed_source = self._home_feed_source()
+
         # 清空搜索时优先恢复当前分类缓存里的发现页，没有输入就不再发请求
         if not self.keyword and not force:
-            key = (self.category, self.sort, self.page)
+            key = (self.category, self.sort, self.page, feed_source or "")
             cached = self._discover_cache.get(key)
             if cached is not None:
                 self._discover_cache.move_to_end(key)
@@ -469,13 +513,16 @@ class DiscoverPage(QWidget):
                 # 搜索严格跟随当前分类：短剧只搜短剧源，其他只搜其他源，
                 # 「全部」才搜索全部启用片源。
                 return self.catalog.search_works(kw, pg, exclude=skip, category=cat)
+            if feed_source:
+                return self.catalog.discover_works(
+                    sort, pg, exclude=skip, category=cat, feed_source=feed_source)
             return self.catalog.discover_works(sort, pg, exclude=skip, category=cat)
 
         def ok(feed: object) -> None:
             if req != self._req_seq:
                 return
             if not kw:
-                self._remember_discover((cat, sort, pg), feed)
+                self._remember_discover((cat, sort, pg, feed_source or ""), feed)
             self._render(feed)  # type: ignore[arg-type]
 
         def bad(msg: str) -> None:
@@ -486,7 +533,7 @@ class DiscoverPage(QWidget):
 
         run_async(work, ok, bad)
 
-    def _remember_discover(self, key: Tuple[str, str, int], groups: object) -> None:
+    def _remember_discover(self, key: Tuple[str, str, int, str], groups: object) -> None:
         self._discover_cache[key] = groups
         self._discover_cache.move_to_end(key)
         while len(self._discover_cache) > 16:

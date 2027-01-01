@@ -79,6 +79,23 @@ def _meta(page: str, key: str) -> str:
     return ""
 
 
+def _last_page(page: str, current: int = 1) -> int:
+    """从站点分页条的 Last 链接读真实总页数；读不到就保守返回当前页。"""
+    for tag in re.findall(r"<a\b[^>]*>", page or "", re.I):
+        if "Go to last page" not in tag:
+            continue
+        href = re.search(r'href\s*=\s*["\']([^"\']+)', tag, re.I)
+        if not href:
+            continue
+        query = urlsplit(html_lib.unescape(href.group(1))).query
+        for value in re.findall(r"(?:^|&)page=(\d+)", query):
+            try:
+                return max(int(current), int(value))
+            except ValueError:
+                continue
+    return max(1, int(current))
+
+
 def _page_title(page: str) -> str:
     raw = ""
     match = re.search(r"<title\b[^>]*>(.*?)</title>", page or "", re.S | re.I)
@@ -241,28 +258,32 @@ class JavTrailersAdapter(Adapter):
         )
 
     def _page(self, url: str, label: str, page_no: int) -> CatalogPage:
+        page_no = max(1, int(page_no or 1))
         raw_page = self._get(url, referer=ORIGIN + "/")
         raw = _parse_cards(raw_page, url, 24)
         items = [self._item(x) for x in raw]
         if not items:
             raise RuntimeError("javtrailers 页面没有可识别预告（站点可能改版）")
-        # 预告源只取首屏：它只是正片的附属资产，不能靠 2 万页把聚合页数撑爆。
+        # 预告源作为「其他」首页的推荐流时按站点真实页码翻页；作为正片附属
+        # 资产被预取时目录层只取第 1 页，不会把这 2 万多页撑进聚合总页数。
         return CatalogPage(
             sections=[Section(label, items, f"预告 · 第 {page_no} 页 · {len(items)} 条")],
-            pages=1, page=page_no,
+            pages=_last_page(raw_page, page_no), page=page_no,
             note=f"javtrailers 预告源 · 第 {page_no} 页 · {len(items)} 条",
         )
 
     def discover(self, sort: str = "updated", page: int = 1) -> CatalogPage:
-        return self._page(f"{ORIGIN}{VIDEO_PATH}?page=1", self.source.name, 1)
+        page_no = max(1, int(page or 1))
+        return self._page(f"{ORIGIN}{VIDEO_PATH}?page={page_no}", self.source.name, page_no)
 
     def search(self, keyword: str, page: int = 1) -> CatalogPage:
         keyword = str(keyword or "").strip()
         if not keyword:
             return CatalogPage(sections=[Section("搜索", [], "请输入番号或关键词")],
                                pages=1, page=1, note="请输入番号或关键词")
-        url = f"{ORIGIN}{SEARCH_PATH.format(q=quote(keyword, safe=''))}?page=1"
-        return self._page(url, f"搜索“{keyword}”", 1)
+        page_no = max(1, int(page or 1))
+        url = f"{ORIGIN}{SEARCH_PATH.format(q=quote(keyword, safe=''))}?page={page_no}"
+        return self._page(url, f"搜索“{keyword}”", page_no)
 
     def _hls(self, page: str) -> Tuple[List[dict], str]:
         """返回清晰度行和最终落地的子列表；子列表才是缓存键。"""

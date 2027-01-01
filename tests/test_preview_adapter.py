@@ -13,7 +13,8 @@ if ROOT not in sys.path:
 
 from juhe.content import ContentStore, product_code
 from juhe.domain import PreviewAsset, TitleDetail
-from juhe.sites.modules.javtrailers import _parse_cards, _page_title, _work_duration
+from juhe.sites.modules.javtrailers import (_last_page, _parse_cards, _page_title,
+                                           _work_duration)
 
 
 HTML = """
@@ -53,6 +54,12 @@ class PreviewAdapterTest(unittest.TestCase):
                          _page_title("<title>SNOS-377 Sample Title Jav Streaming Online - JavTrailers.com</title>"))
         self.assertEqual(0, _work_duration("<html></html>"))
         self.assertEqual(9_600_000, _work_duration('{"duration":"PT02H40M00S"}'))
+
+    def test_last_page_reads_real_site_page_count(self) -> None:
+        page = ('<a href="/videos?page=22241" aria-label="Go to last page">'
+                '<span>»</span></a>')
+        self.assertEqual(22241, _last_page(page, 1))
+        self.assertEqual(3, _last_page("<html>no pagination</html>", 3))
 
     def test_preview_asset_is_persisted_without_creating_second_work(self) -> None:
         db = os.path.join(tempfile.mkdtemp(prefix="juhe-preview-"), "content.db")

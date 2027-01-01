@@ -22,6 +22,8 @@ class _FakeCatalog:
         self.sources_by_category = sources_by_category
         self.searchable = searchable or {}
         self.calls = []
+        self.rev = "1"
+        self.role = {}
 
     def category_sources(self, category):
         if category == "all":
@@ -36,13 +38,20 @@ class _FakeCatalog:
     def category_searchable(self, category):
         return self.searchable.get(category, True)
 
-    def discover_works(self, sort="updated", page=1, exclude=None, category=None):
-        self.calls.append(("discover", category, page))
+    def discover_works(self, sort="updated", page=1, exclude=None, category=None,
+                       feed_source=None):
+        self.calls.append(("discover", category, page, feed_source))
         return CatalogPage(sections=[], pages=2, page=page, aggregated=True)
 
     def search_works(self, keyword, page=1, exclude=None, category=None):
         self.calls.append(("search", category, page, keyword))
         return CatalogPage(sections=[], pages=1, page=page, aggregated=True)
+
+    def source_asset_role(self, source_id):
+        return self.role.get(source_id, "feature")
+
+    def revision(self):
+        return self.rev
 
     def invalidate_works(self):
         return None
@@ -200,6 +209,32 @@ class DiscoverCategoryTest(unittest.TestCase):
         cards = page._work_flow.findChildren(PosterCard)
         self.assertEqual(2, len(cards))
         self.assertEqual({item.url for item in items}, {card.item.url for card in cards})
+
+    def test_last_preview_source_drives_other_home_feed(self) -> None:
+        missav = Source("m", "旧片源", "https://m.test", category="other")
+        jav = Source("j", "新片源", "https://j.test", category="other")
+        catalog = _FakeCatalog({"other": [missav, jav]}, searchable={"other": True})
+        catalog.role = {"j": "preview"}
+        page = _page(catalog)
+        with patch("juhe.ui.pages.run_async", side_effect=lambda work, ok, bad: ok(work())):
+            page.reload(1)
+            page._on_category(page.cat_group.buttons()[2])
+        self.assertEqual(("discover", "other", 1, "j"), catalog.calls[-1])
+
+    def test_external_source_revision_clears_discover_cache(self) -> None:
+        catalog = _FakeCatalog({
+            "other": [Source("o", "其他", "https://o.test", category="other")],
+        }, searchable={"other": True})
+        page = _page(catalog)
+        with patch("juhe.ui.pages.run_async", side_effect=lambda work, ok, bad: ok(work())):
+            page.reload(1)
+            page._on_category(page.cat_group.buttons()[2])
+            before = len(catalog.calls)
+            page.reload(1)  # 命中缓存，不发请求
+            self.assertEqual(before, len(catalog.calls))
+            catalog.rev = "2"
+            page.reload(1)
+        self.assertEqual(before + 1, len(catalog.calls))
 
 
 if __name__ == "__main__":
