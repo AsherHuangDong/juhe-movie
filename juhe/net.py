@@ -344,14 +344,28 @@ def _cache_put(url: str, body: bytes, ctype: str) -> None:
             state.unmark(info[1])
 
 
+def _mark_segment_cached(key: str, index: int) -> None:
+    """把当前播放会话里已命中的分片标回缓存位图。
+
+    切集/换线会重建 _HlsState，但内存分片仍然在；命中缓存时必须补标，
+    否则进度条会把已经缓存过的分片重新算成 0。
+    """
+    with _hls_lock:
+        state = _hls_states.get(key)
+    if state is not None:
+        state.mark(index)
+
+
 def _load_segment(url: str, headers: Dict[str, str], key: str, index: int) -> Tuple[bytes, str]:
     """下载并缓存单个 HLS 分片；同一 URL 的并发请求只下载一次。"""
     got = _cache_get(url)
     if got is not None:
+        _mark_segment_cached(key, index)
         return got
     with _segment_lock(url):
         got = _cache_get(url)
         if got is not None:
+            _mark_segment_cached(key, index)
             return got
         hdrs = dict(headers)
         hdrs.setdefault("User-Agent", UA)
@@ -361,10 +375,7 @@ def _load_segment(url: str, headers: Dict[str, str], key: str, index: int) -> Tu
         body = r.content
         ctype = r.headers.get("Content-Type") or "application/octet-stream"
         _cache_put(url, body, ctype)
-        with _hls_lock:
-            state = _hls_states.get(key)
-        if state is not None:
-            state.mark(index)
+        _mark_segment_cached(key, index)
         return body, ctype
 
 
