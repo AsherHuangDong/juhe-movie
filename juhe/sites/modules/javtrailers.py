@@ -385,7 +385,7 @@ class JavTrailersAdapter(Adapter):
             "paging": True,
             "asset_role": "preview",
             "search_mode": "html",
-            "search_paging": "site /search/<q> (first page only for preview assets)",
-            "note": "只提供公开 free preview；作为正片附属资产，不建第二部作品",
+            "search_paging": "site /search/<q>?page=N; real pages from Go to last page",
+            "note": "只提供公开 free preview；作为正片附属资产，不建第二部作品；单源首页流可按真实页码翻页",
         })
         return data
