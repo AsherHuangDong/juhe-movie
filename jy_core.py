@@ -61,13 +61,11 @@ def safe_name(text: str, limit: int = 90) -> str:
 
 
 def find_ffmpeg() -> str | None:
-    exe = shutil.which("ffmpeg")
-    if exe:
-        return exe
-    for cand in (r"D:\ffmpeg-8.0.1-full_build\bin\ffmpeg.exe",):
+    for cand in (r"D:\ffmpeg-9.1-full_build\bin\ffmpeg.exe",
+                 r"D:\ffmpeg-8.0.1-full_build\bin\ffmpeg.exe"):
         if os.path.exists(cand):
             return cand
-    return None
+    return shutil.which("ffmpeg")
 
 
 # ---------------------------------------------------------------------------

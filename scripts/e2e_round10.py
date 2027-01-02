@@ -80,10 +80,13 @@ def _atomic_json(path: Path, data: Any) -> None:
 
 
 def _ffprobe_duration(path: str) -> float:
-    exe = shutil.which("ffprobe")
-    if not exe:
-        cand = Path(r"D:\ffmpeg-8.0.1-full_build\bin\ffprobe.exe")
-        exe = str(cand) if cand.exists() else ""
+    exe = ""
+    for cand in (Path(r"D:\ffmpeg-9.1-full_build\bin\ffprobe.exe"),
+                 Path(r"D:\ffmpeg-8.0.1-full_build\bin\ffprobe.exe")):
+        if cand.exists():
+            exe = str(cand)
+            break
+    exe = exe or shutil.which("ffprobe")
     if not exe:
         return 0.0
     try:
@@ -256,11 +259,11 @@ class _FixtureHandler(BaseHTTPRequestHandler):
 
 
 def _ffmpeg_exe() -> str:
-    exe = shutil.which("ffmpeg")
-    if exe:
-        return exe
-    cand = Path(r"D:\ffmpeg-8.0.1-full_build\bin\ffmpeg.exe")
-    return str(cand) if cand.exists() else ""
+    for cand in (Path(r"D:\ffmpeg-9.1-full_build\bin\ffmpeg.exe"),
+                 Path(r"D:\ffmpeg-8.0.1-full_build\bin\ffmpeg.exe")):
+        if cand.exists():
+            return str(cand)
+    return shutil.which("ffmpeg") or ""
 
 
 def _make_fixture_hls(sample: Path, dest: Path) -> None:

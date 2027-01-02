@@ -20,7 +20,7 @@
 | pycryptodome | 3.23.0 → **4.8.1** | 4.8.1 | 已升级 | 荔枝封面 AES-CBC 解密真实样本通过（解出 JPEG 181,262 B）。 |
 | PyInstaller | 6.18.0 → **6.22.3** | 6.22.3 | 已升级 | 打包链；4.5.3 目录版/单文件版均自检通过。 |
 | pyinstaller-hooks-contrib | 2025.10 → **2026.11** | 2026.11 | 已升级 | PyInstaller 钩子包；与 6.22.3 配套。 |
-| FFmpeg CLI / ffprobe | 8.0.1 full build | 9.1 | 待升级（跨工具共享） | 下载封装与片库体检用；该二进制同时被 VideoMerger 等工具走 `PATH` 使用，单方面替换会影响别的工具，需产品协调后统一升级。回退：保留 `D:\ffmpeg-8.0.1-full_build` 原目录。 |
+| FFmpeg CLI / ffprobe | 8.0.1 → **9.1** full build | 9.1 | 已升级 | 下载封装与片库体检用。应用显式优先 `D:\ffmpeg-9.1-full_build`，即使 `PATH` 仍指向 8.0.1 也不会用错；`JUHE_FFMPEG` 可覆盖。9.1 目录保留，8.0.1 目录保留作回退。真实 HLS 取证：98 段可读，`-ss 12` 退出码 0，首帧 1920×1080。 |
 
 ## 2 内封装底座（无独立版本号，按真实站点行为对齐）
 
@@ -47,6 +47,8 @@
 
 > 野果第 2 页 105 条、missav 第 2 页与第 1 页有重叠，是站点自身“推荐位/置顶”行为；本轮只做依赖对齐，不改变既有分页策略。
 
+**FFmpeg 9.1 CLI 真实 HLS 取证（4.5.4）**：荔枝《我在女子监狱当保安》第 1 集，播放列表 200 / 39,046 B / 98 段；`ffmpeg -ss 12 -i <本机代理>` 退出码 0，首帧 569,973 B，ffprobe 9.1 读回 **1920×1080**；`ffmpeg -version` 与 `ffprobe -version` 均为 `9.1-full_build-www.gyan.dev`。
+
 ## 4 升级边界与回退
 
 - 升级只在 `.venv` 内；`requirements.txt` / `requirements-dev.txt` 固定精确版本，CI 按同一份文件安装。
@@ -58,5 +60,5 @@
 ## 5 未验证
 
 - Python 3.12.16 没有 Windows 安装器，未做解释器补丁升级；3.13 未做跨 minor 验证。
-- FFmpeg CLI 9.1 未替换，保持 8.0.1；仅 Qt 内置 FFmpeg 9.x 参与播放。
+- 系统 `PATH` 仍指向 `D:\ffmpeg-8.0.1-full_build`；应用已显式优先 9.1，但其他直接调用 `ffmpeg` 的脚本会走 8.0.1，需各工具自行切换。
 - 柚子源在离屏探针下经本机代理首分片打开失败（`Failed to open an initialization section`），但同一代理的播放列表、init、首分片用 `requests` 均 200；真实播放取证改用荔枝源。该现象未判定为依赖回归，列入后续单独排查。

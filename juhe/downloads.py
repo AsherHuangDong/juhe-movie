@@ -51,13 +51,17 @@ def episode_job_title(series_title: str, episode: Episode) -> str:
 
 
 def ffmpeg_path() -> str:
-    found = shutil.which("ffmpeg")
-    if found:
-        return found
-    for cand in (r"D:\ffmpeg-8.0.1-full_build\bin\ffmpeg.exe",):
-        if os.path.exists(cand):
+    """优先 9.1，缺失才回退 8.0.1 / PATH；JUHE_FFMPEG 可覆盖。"""
+    override = os.environ.get("JUHE_FFMPEG") or ""
+    if override:
+        cand = override if override.lower().endswith(".exe") else os.path.join(override, "bin", "ffmpeg.exe")
+        if os.path.isfile(cand):
             return cand
-    return ""
+    for home in (r"D:\ffmpeg-9.1-full_build", r"D:\ffmpeg-8.0.1-full_build"):
+        cand = os.path.join(home, "bin", "ffmpeg.exe")
+        if os.path.isfile(cand):
+            return cand
+    return shutil.which("ffmpeg") or ""
 
 
 @dataclass

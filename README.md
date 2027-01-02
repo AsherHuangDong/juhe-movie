@@ -1,10 +1,10 @@
-# 聚合影库 4.5.3 · Windows 原生桌面客户端
+# 聚合影库 4.5.4 · Windows 原生桌面客户端
 
 聚合影库是一个把多个短剧片源收敛成“一部剧一张卡”的 Windows 桌面客户端。界面用
 PySide6/Qt6 原生控件，播放器是 `QMediaPlayer + QVideoSink + QPainter` 自绘画布，
 不套网页容器，不依赖 Electron、pywebview 或本地网页服务。
 
-当前版本：**4.5.3**（2027-01-03）。本轮把底层依赖对齐最新：`requests` 升到 2.34.2、`urllib3` 2.8.1、`certifi` 2026.11.20、`charset-normalizer` 3.5.3、`idna` 3.22、`pycryptodome` 4.8.1，构建链升到 `PyInstaller` 6.22.3；PySide6/Qt 6.12.1 已是 PyPI 最新，QtMultimedia 内置 FFmpeg 9.x 随 Qt 保持最新。逐项清单与真实站点/真实播放取证见 [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md)。4.5.2 的进度条帧预览精确 seek、未缓存位置出图、无「横屏 / 竖屏」角标，以及 4.4.13 的尾页普通分页、`_WorkStream.jump_page()` 按页码比例并发直达等既有能力保持不变。
+当前版本：**4.5.4**（2027-01-03）。本轮把系统 FFmpeg CLI / ffprobe 从 8.0.1 切到 **9.1**，与视频无损合并、追更管家统一；应用显式优先 `D:\ffmpeg-9.1-full_build`，即使 `PATH` 仍指向 8.0.1 也不会用错，`JUHE_FFMPEG` 可覆盖，8.0.1 目录保留作回退。4.5.3 的依赖升级（requests 2.34.2、urllib3 2.8.1、certifi 2026.11.20、charset-normalizer 3.5.3、idna 3.22、pycryptodome 4.8.1、PyInstaller 6.22.3）以及 4.5.2 的帧预览精确 seek、无「横屏 / 竖屏」角标继续保留。逐项清单与真实取证见 [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md)。
 
 > 维护者文档：[docs/SKILL.md](docs/SKILL.md) —— `juhe-movie` 本地技能文档的仓库同步副本，包含片源适配、播放/下载链路、新源接入闭环、排障与发版约束。
 >
@@ -17,7 +17,7 @@ PySide6/Qt6 原生控件，播放器是 `QMediaPlayer + QVideoSink + QPainter` �
 普通用户只需要 Release 里的单文件 exe，不需要安装 Python。
 
 ```powershell
-$Version = "4.5.3"
+$Version = "4.5.4"
 $Base = "https://github.com/AsherHuangDong/juhe-movie/releases/download/v$Version"
 $Exe = "juhe-movie-$Version-win64.exe"
 
@@ -34,10 +34,10 @@ Release 同时提供：
 
 | 资产 | 用途 |
 | --- | --- |
-| `juhe-movie-4.5.3-win64.exe` | 单文件版，下载后双击即用 |
-| `juhe-movie-4.5.3-win64.exe.sha256` | 单文件版 SHA256 |
-| `juhe-movie-4.5.3-win64.zip` | 便携目录版，解压后双击 `聚合影库.exe` |
-| `juhe-movie-4.5.3-win64.zip.sha256` | 便携目录版 SHA256 |
+| `juhe-movie-4.5.4-win64.exe` | 单文件版，下载后双击即用 |
+| `juhe-movie-4.5.4-win64.exe.sha256` | 单文件版 SHA256 |
+| `juhe-movie-4.5.4-win64.zip` | 便携目录版，解压后双击 `聚合影库.exe` |
+| `juhe-movie-4.5.4-win64.zip.sha256` | 便携目录版 SHA256 |
 
 > 单文件版首次启动会先解包到系统临时目录，可能比目录版慢几秒；设置、历史、
 > 内容库、片源体检和下载任务仍写在 **exe 所在目录**，不会写进临时解包目录。
@@ -53,7 +53,7 @@ Release 同时提供：
 | 源码运行 | Python **3.12.x**（本机以 3.12.10 验证；3.12.16 仅有源码包，无 Windows 安装器） |
 | 运行依赖 | `PySide6==6.12.1`、`requests==2.34.2`、`urllib3==2.8.1`、`certifi==2026.11.20`、`charset-normalizer==3.5.3`、`idna==3.22`、`pycryptodome==4.8.1` |
 | 构建依赖 | `pyinstaller==6.22.3`、`pyinstaller-hooks-contrib==2026.11`，见 `requirements-dev.txt` |
-| 下载/转封装 | FFmpeg 与 ffprobe，需在 `PATH` 中；播放 HLS 由 QtMultimedia 的 FFmpeg 后端负责 |
+| 下载/转封装 | FFmpeg 与 ffprobe **9.1**；应用显式优先 `D:\ffmpeg-9.1-full_build`，`JUHE_FFMPEG` 可覆盖，8.0.1 保留回退；播放 HLS 由 QtMultimedia 的 FFmpeg 后端负责 |
 | 磁盘 | 单文件版约 70 MB；下载剧集另计 |
 
 FFmpeg 安装后请确认：
@@ -63,8 +63,7 @@ ffmpeg -version
 ffprobe -version
 ```
 
-程序会优先从 `PATH` 查找；旧机器上也保留了 `D:\ffmpeg-8.0.1-full_build\bin`
-的兼容查找，但不要求放在这个路径。
+程序显式优先 `D:\ffmpeg-9.1-full_build\bin`，即使 `PATH` 里还是 8.0.1 也不会用错；可用环境变量 `JUHE_FFMPEG` 指向别的 `ffmpeg.exe` 或安装目录。`D:\ffmpeg-8.0.1-full_build\bin` 保留作回退，不要求放在这个路径。
 
 ---
 
@@ -72,7 +71,7 @@ ffprobe -version
 
 ### A. 直接运行 Release 的 exe（推荐）
 
-1. 按上面的“下载与校验”拿到 `juhe-movie-4.5.3-win64.exe`。
+1. 按上面的“下载与校验”拿到 `juhe-movie-4.5.4-win64.exe`。
 2. 把它放进一个有写入权限的目录，例如 `D:\Apps\juhe-movie\`。
 3. 双击 exe。
 4. 第一次启动会在同目录生成 `juhe_settings.json`、`juhe_history.db`、
@@ -119,8 +118,8 @@ pwsh -File .\scripts\build.ps1 -Python .\.venv-build\Scripts\python.exe
 1. `compileall` + 全量单元测试；
 2. PyInstaller 目录版，并运行 `聚合影库.exe --self-test`；
 3. PyInstaller 单文件版，并在临时目录运行 `juhe-movie.exe --self-test`；
-4. 产出 `release\juhe-movie-4.5.3-win64.exe`、`.exe.sha256`、
-   `release\juhe-movie-4.5.3-win64.zip`、`.zip.sha256`。
+4. 产出 `release\juhe-movie-4.5.4-win64.exe`、`.exe.sha256`、
+   `release\juhe-movie-4.5.4-win64.zip`、`.zip.sha256`。
 
 单文件构建配置在 `juhe_onefile.spec`，目录版配置在 `juhe.spec`。
 
@@ -176,7 +175,7 @@ pwsh -File .\scripts\build.ps1 -Python .\.venv-build\Scripts\python.exe
 ### 2. 提示缺少 DLL、Qt 插件或 `_internal`
 
 说明拿到的是目录版的 exe，却被单独复制了出来。目录版必须保留整个文件夹；
-想只拿一个文件，请下载 `juhe-movie-4.5.3-win64.exe` 单文件版。
+想只拿一个文件，请下载 `juhe-movie-4.5.4-win64.exe` 单文件版。
 
 ### 3. 搜索或播放失败，界面只显示一句话
 
@@ -299,7 +298,7 @@ ui ──► catalog ──► sources（适配器）──► net（HTTP / HLS 
 
 ## 八、版本与许可
 
-当前版本 **4.5.3**，发布于 2027-01-03。历史版本与资产见
+当前版本 **4.5.4**，发布于 2027-01-03。历史版本与资产见
 [GitHub Releases](https://github.com/AsherHuangDong/juhe-movie/releases)。
 
 本仓库未采用 OSI 开源许可证。源码公开仅供学习参考；个人可在本地安装和使用，

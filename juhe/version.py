@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 APP_NAME = "聚合影库"
-VERSION = "4.5.3"
+VERSION = "4.5.4"
 BUILD_CHANNEL = "stable"
 
 
 def version_text() -> str:
     return f"{APP_NAME} {VERSION}"
+
 
 

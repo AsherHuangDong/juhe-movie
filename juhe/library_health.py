@@ -69,9 +69,7 @@ def _int(value, default: int = 0) -> int:
 
 
 def ffprobe_path() -> str:
-    found = shutil.which("ffprobe")
-    if found:
-        return found
+    """与 ffmpeg 同目录优先（9.1），找不到再回退 PATH。"""
     try:
         from .downloads import ffmpeg_path
 
@@ -82,10 +80,11 @@ def ffprobe_path() -> str:
                 return cand
     except Exception:  # noqa: BLE001
         pass
-    for cand in (r"D:\ffmpeg-8.0.1-full_build\bin\ffprobe.exe",):
+    for cand in (r"D:\ffmpeg-9.1-full_build\bin\ffprobe.exe",
+                 r"D:\ffmpeg-8.0.1-full_build\bin\ffprobe.exe"):
         if os.path.isfile(cand):
             return cand
-    return ""
+    return shutil.which("ffprobe") or ""
 
 
 def probe_file(path: str) -> dict:

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import subprocess
 import sys
 
 # QtMultimedia 的 HLS/AES 支持来自 FFmpeg 后端，显式指定避免走系统私有后端
@@ -58,6 +59,20 @@ def _self_test() -> int:
     print(f"requests {requests.__version__}")
     print(f"pycryptodome {Crypto.__version__}")
     print(f"data_dir {DATA_DIR}")
+    from juhe.downloads import ffmpeg_path
+
+    ff = ffmpeg_path()
+    if ff:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            ver = subprocess.run([ff, "-version"], capture_output=True, text=True,
+                                 timeout=15, creationflags=flags)
+            line = (ver.stdout or "").splitlines()[0] if ver.stdout else ff
+        except Exception:  # noqa: BLE001
+            line = ff
+        print(f"ffmpeg {line}")
+    else:
+        print("ffmpeg not found")
     print("self-test ok")
     return 0
 

@@ -1,5 +1,20 @@
 # 变更记录
 
+## 4.5.4 · 2027-01-03
+
+### 变更
+
+- 系统 FFmpeg CLI / ffprobe 从 8.0.1 切到 **9.1**，与视频无损合并、追更管家统一版本。
+- 新增选择顺序：`JUHE_FFMPEG` 环境变量 → `D:\ffmpeg-9.1-full_build` → `D:\ffmpeg-8.0.1-full_build` → `PATH`。即使 `PATH` 仍指向 8.0.1，应用也优先使用 9.1。
+- 下载封装、片库体检、`jy_core` / `youzi_dl` 兼容入口与 e2e 脚本同步改为 9.1 优先；8.0.1 目录保留作回退。
+- 新增回归测试 `tests/test_ffmpeg_resolution.py`：9.1 优先于 PATH、9.1 缺失回退 8.0.1、环境变量覆盖。
+
+### 验证
+
+- 真实 HLS（荔枝「我在女子监狱当保安」第 1 集）：播放列表 98 段可读；FFmpeg 9.1 `-ss 12` 取帧退出码 0，首帧 **1920×1080**，ffprobe 读回分辨率一致。
+- Qt 真实播放复核：首帧 1920×1080、6.29 s 内 155 帧、seek 到 12.000 s 被接受，`error=""`。
+- `ffmpeg -version` 与 `ffprobe -version` 均为 `9.1-full_build-www.gyan.dev`，退出码 0。
+
 ## 4.5.3 · 2027-01-03
 
 ### 维护
