@@ -45,6 +45,10 @@ if (-not $Python) {
 }
 if (-not $Python) {
     $candidates = @()
+    # 仓库内虚拟环境优先：构建依赖与运行时依赖以 requirements*.txt 为准，
+    # 不再借开发机全局 site-packages（全局包可能被其他工具升级/降级）。
+    $candidates += (Join-Path $Root ".venv\Scripts\python.exe")
+    $candidates += (Join-Path $Root ".venv-build\Scripts\python.exe")
     $py = Get-Command py -ErrorAction SilentlyContinue
     if ($py) {
         $resolved = & $py.Source -3.12 -c "import sys; print(sys.executable)" 2>$null
@@ -68,6 +72,7 @@ $Version = (& $Python -c "from juhe.version import VERSION; print(VERSION)").Tri
 if (-not $Version) { throw "读取版本号失败" }
 
 Write-Host "== 聚合影库 $Version 构建 ==" -ForegroundColor Cyan
+& $Python -c "import sys, PySide6, requests, Crypto, urllib3, certifi; from importlib.metadata import version; print('构建依赖：Python %s / PySide6 %s / requests %s / urllib3 %s / certifi %s / pycryptodome %s' % (sys.version.split()[0], PySide6.__version__, requests.__version__, urllib3.__version__, version('certifi'), Crypto.__version__))"
 & $Python -m compileall -q juhe tests
 if ($LASTEXITCODE -ne 0) { throw "compileall 失败" }
 & $Python -m unittest discover -s tests -v

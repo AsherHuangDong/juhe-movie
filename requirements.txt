@@ -1,4 +1,9 @@
 # 已在 Python 3.12 / Windows x64 上验证的运行时依赖
+# 2027-01-03 依赖对齐：requests 系与 pycryptodome 升级后已跑全量回归与真实站点取证。
 PySide6==6.12.1
-requests==2.32.4
-pycryptodome==3.23.0
+requests==2.34.2
+urllib3==2.8.1
+certifi==2026.11.20
+charset-normalizer==3.5.3
+idna==3.22
+pycryptodome==4.8.1
