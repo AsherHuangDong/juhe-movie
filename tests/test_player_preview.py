@@ -51,7 +51,6 @@ class SeekPreviewWidgetTest(unittest.TestCase):
         img.fill(0)
         widget.set_frame(img)
         self.assertEqual((widget.width(), widget.height()), (112, 200))
-        self.assertEqual(widget._orientation, "竖屏")
 
     def test_landscape_frame_resizes_card(self) -> None:
         widget = SeekPreview()
@@ -59,7 +58,6 @@ class SeekPreviewWidgetTest(unittest.TestCase):
         img.fill(0)
         widget.set_frame(img)
         self.assertEqual((widget.width(), widget.height()), (240, 135))
-        self.assertEqual(widget._orientation, "横屏")
 
     def test_unavailable_only_replaces_placeholder(self) -> None:
         widget = SeekPreview()
@@ -111,6 +109,7 @@ class _PreviewPlayer:
         self.state = QMediaPlayer.PlayingState
         self.seeks = []
         self.paused = 0
+        self.plays = 0
 
     def playbackState(self):
         return self.state
@@ -119,8 +118,20 @@ class _PreviewPlayer:
         self.paused += 1
         self.state = QMediaPlayer.PausedState
 
+    def play(self) -> None:
+        self.plays += 1
+        self.state = QMediaPlayer.PlayingState
+
     def setPosition(self, value: int) -> None:
         self.seeks.append(value)
+
+
+class _PreviewTimer:
+    def __init__(self) -> None:
+        self.started = 0
+
+    def start(self) -> None:
+        self.started += 1
 
 
 class PreviewDecoderStateTest(unittest.TestCase):
@@ -157,6 +168,91 @@ class PreviewDecoderStateTest(unittest.TestCase):
         PlayerPage._on_preview_status(page, QMediaPlayer.InvalidMedia)
         self.assertFalse(page._preview_ready)
         self.assertFalse(page._preview_waiting)
+
+
+class PreviewRequestTest(unittest.TestCase):
+    def test_uncached_seek_plays_until_frame_arrives(self) -> None:
+        player = _PreviewPlayer()
+        player.state = QMediaPlayer.PausedState
+        page = SimpleNamespace(
+            seek_preview=SimpleNamespace(isVisible=lambda: True, time_ms=lambda: 42_000),
+            controls=SimpleNamespace(seek=SimpleNamespace(maximum=100_000)),
+            _preview_playlist_url="",
+            _preview_clip_url="",
+            _preview_clip_start=0,
+            _preview_clip_end=0,
+            _preview_ready=True,
+            _preview_waiting=False,
+            _preview_player=player,
+            _preview_target=0,
+            _preview_expect=0,
+            _preview_timeout=_PreviewTimer(),
+        )
+        PlayerPage._request_preview_frame(page)
+        self.assertEqual(player.seeks, [42_000])
+        self.assertEqual(player.plays, 1, "只暂停 seek 不会解码未缓存分片，必须短暂播放")
+        self.assertEqual(page._preview_timeout.started, 1)
+
+
+class _BufferPlayer(_PreviewPlayer):
+    def __init__(self) -> None:
+        super().__init__()
+        self.device = None
+        self.url = ""
+        self.stopped = 0
+
+    def stop(self) -> None:
+        self.stopped += 1
+
+    def setSourceDevice(self, device, url) -> None:
+        self.device = device
+        self.url = url.toString()
+
+
+class SegmentBufferPreviewTest(unittest.TestCase):
+    def test_segment_bytes_decode_from_qbuffer_without_seeking(self) -> None:
+        player = _BufferPlayer()
+        page = SimpleNamespace(
+            _preview_buf_token=7,
+            _preview_buf_pending=3,
+            _preview_playlist_url="",
+            _preview_target=1000,
+            _preview_player=player,
+            _preview_ready=False,
+            _preview_expect=1,
+            seek_preview=SimpleNamespace(isVisible=lambda: True),
+        )
+        PlayerPage._on_preview_segment(page, 7, (b"segment-bytes", 3, 1000, 3000))
+        self.assertIsNotNone(page._preview_buf)
+        self.assertEqual(bytes(page._preview_buf.data()), b"segment-bytes")
+        self.assertEqual(page._preview_buf_index, 3)
+        self.assertEqual(page._preview_ready, True)
+        self.assertIs(player.device, page._preview_buf)
+        self.assertIn("preview-segment-3", player.url)
+        self.assertEqual(player.plays, 1)
+
+    def test_buffer_media_stays_playing_for_first_frame(self) -> None:
+        player = _PreviewPlayer()
+        page = SimpleNamespace(
+            _preview_player=player,
+            _preview_buf=object(),
+            _preview_ready=False,
+            _preview_waiting=False,
+            _preview_target=42_000,
+        )
+        PlayerPage._on_preview_status(page, QMediaPlayer.LoadedMedia)
+        self.assertEqual(player.paused, 0, "QBuffer 暂停会停在无画面状态")
+
+
+class PreviewIndexTest(unittest.TestCase):
+    def test_target_lands_on_150th_two_second_segment(self) -> None:
+        from unittest.mock import patch
+        from juhe.net import StreamServer
+        state = SimpleNamespace(segments=[SimpleNamespace(duration=2.0) for _ in range(158)])
+        with patch("juhe.net._hls_state_for_key", return_value=state):
+            index, start = StreamServer.instance().preview_index("any", 300_863)
+        self.assertEqual(index, 150)
+        self.assertEqual(start, 300_000)
 
 
 if __name__ == "__main__":

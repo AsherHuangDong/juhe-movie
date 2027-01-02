@@ -220,6 +220,8 @@ def _suffix(sid: str, url: str) -> str:
 class _Registry:
     def __init__(self) -> None:
         self._data: Dict[str, Tuple[str, Dict[str, str]]] = {}
+        self._inline: Dict[str, bytes] = {}
+        self._inline_order: List[str] = []
         self._seq = 0
         self._lock = threading.Lock()
 
@@ -230,9 +232,25 @@ class _Registry:
             self._data[sid] = (url, dict(headers))
             return sid
 
+    def put_inline(self, body: bytes) -> str:
+        """登记本地生成的 HLS 播放列表；预览片段不需要再走远端。"""
+        with self._lock:
+            self._seq += 1
+            sid = f"{self._seq:x}"
+            self._inline[sid] = body
+            self._inline_order.append(sid)
+            while len(self._inline_order) > 32:
+                old = self._inline_order.pop(0)
+                self._inline.pop(old, None)
+            return sid
+
     def get(self, sid: str) -> Optional[Tuple[str, Dict[str, str]]]:
         with self._lock:
             return self._data.get(sid)
+
+    def get_inline(self, sid: str) -> Optional[bytes]:
+        with self._lock:
+            return self._inline.get(sid)
 
 
 _registry = _Registry()
@@ -261,6 +279,7 @@ class _HlsState:
     key: str
     segments: List[HlsSegment]
     headers: Dict[str, str]
+    map_uri: str = ""
     cached: List[bool] = field(init=False)
     lock: threading.Lock = field(default_factory=threading.Lock)
     stop: threading.Event = field(default_factory=threading.Event)
@@ -448,12 +467,16 @@ def _hls_state_for_key(key: str) -> Optional[_HlsState]:
     return None
 
 
-def _hls_state_for(key: str, segments: List[HlsSegment], headers: Dict[str, str]) -> _HlsState:
+def _hls_state_for(key: str, segments: List[HlsSegment], headers: Dict[str, str],
+                   map_uri: str = "") -> _HlsState:
     with _hls_lock:
         state = _hls_states.get(key)
         if state is None:
-            state = _HlsState(key=key, segments=segments, headers=dict(headers))
+            state = _HlsState(key=key, segments=segments, headers=dict(headers),
+                              map_uri=str(map_uri or ""))
             _hls_states[key] = state
+        elif map_uri and state.map_uri != map_uri:
+            state.map_uri = str(map_uri)
         _bind_hls_child(key)
         return state
 
@@ -549,6 +572,9 @@ class _Handler(BaseHTTPRequestHandler):
 
         if parsed.path.startswith("/m/"):
             sid = parsed.path[3:].split(".")[0]
+            inline = _registry.get_inline(sid)
+            if inline is not None:
+                return self._send_bytes(inline, "application/vnd.apple.mpegurl")
             entry = _registry.get(sid)
             if not entry:
                 return self._fail(404, "unknown media")
@@ -586,7 +612,7 @@ class _Handler(BaseHTTPRequestHandler):
                     if children:
                         with _hls_lock:
                             _hls_children[url] = children
-                state = (_hls_state_for(url, playlist.segments, headers)
+                state = (_hls_state_for(url, playlist.segments, headers, playlist.map_uri)
                          if playlist.segments else None)
                 out_lines = []
                 seg_index = 0
@@ -657,7 +683,125 @@ class StreamServer:
         sid = _registry.put(url, dict(headers or {}))
         return f"http://127.0.0.1:{self.port}{_suffix(sid, url)}"
 
+    def preview_clip(self, playlist_url: str, target_ms: int,
+                     span_ms: int = 60000) -> Tuple[str, int, int]:
+        """为进度条预览生成一段本地短播放列表。
+
+        直接从整片 VOD 里 seek 到几十分钟后的未缓存位置时，FFmpeg 会打开目标
+        分片却拿不到帧；改成只包含目标分片附近的短列表，预览解码器从列表头
+        解码，未缓存位置也能出帧。返回 (本地地址, 片段起点毫秒, 片段时长毫秒)。
+        """
+        state = _hls_state_for_key(str(playlist_url or ""))
+        if state is None or not state.segments:
+            return "", 0, 0
+        target = max(0, int(target_ms or 0))
+        starts: List[float] = []
+        total = 0.0
+        for seg in state.segments:
+            starts.append(total)
+            total += max(0.0, float(seg.duration or 0.0))
+        if target >= int(total * 1000) and state.segments:
+            index = len(state.segments) - 1
+        else:
+            index = 0
+            for i, start in enumerate(starts):
+                dur = max(0.0, float(state.segments[i].duration or 0.0))
+                if start * 1000 <= target < (start + dur) * 1000:
+                    index = i
+                    break
+        clip_start = int(starts[index] * 1000)
+        rows: List[Tuple[int, HlsSegment]] = []
+        end_ms = target + max(1000, int(span_ms or 60000))
+        last = len(state.segments)
+        for i in range(index, last):
+            rows.append((i, state.segments[i]))
+            if starts[i] * 1000 + max(0.0, float(state.segments[i].duration or 0.0)) * 1000 >= end_ms:
+                break
+        if not rows:
+            return "", 0, 0
+
+        base = f"http://127.0.0.1:{self.port}"
+        max_dur = max(1.0, max(float(seg.duration or 0.0) for _, seg in rows))
+        lines = [
+            "#EXTM3U",
+            "#EXT-X-VERSION:7",
+            f"#EXT-X-TARGETDURATION:{int(max_dur + 0.999)}",
+            "#EXT-X-MEDIA-SEQUENCE:0",
+            "#EXT-X-PLAYLIST-TYPE:VOD",
+        ]
+        if state.map_uri:
+            sid = _registry.put(state.map_uri, state.headers)
+            _seg_meta[sid] = (state.key, -1)
+            _cache_meta[state.map_uri] = (state.key, -1)
+            lines.append(f'#EXT-X-MAP:URI="{base}{_suffix(sid, state.map_uri)}"')
+        lines.append("#EXT-X-DISCONTINUITY")
+
+        last_key: Optional[Tuple[str, str, bytes]] = None
+        for index, seg in rows:
+            key = seg.key
+            if key is not None and str(key.method or "").upper() not in ("", "NONE") and key.uri:
+                sig = (str(key.method).upper(), str(key.uri), bytes(key.iv or b""))
+                if sig != last_key:
+                    sid = _registry.put(key.uri, state.headers)
+                    _seg_meta[sid] = (state.key, -1)
+                    _cache_meta[key.uri] = (state.key, -1)
+                    attrs = f'METHOD={sig[0]},URI="{base}{_suffix(sid, key.uri)}"'
+                    if key.iv:
+                        attrs += f",IV=0x{bytes(key.iv).hex()}"
+                    lines.append(f"#EXT-X-KEY:{attrs}")
+                    last_key = sig
+            if seg.byterange and seg.byterange[0]:
+                lines.append(f"#EXT-X-BYTERANGE:{seg.byterange[0]}@{seg.byterange[1]}")
+            sid = _registry.put(seg.url, state.headers)
+            _seg_meta[sid] = (state.key, index)
+            _cache_meta[seg.url] = (state.key, index)
+            lines.append(f"#EXTINF:{max(0.0, float(seg.duration or 0.0)):.3f},")
+            lines.append(f"{base}{_suffix(sid, seg.url)}")
+        lines.append("#EXT-X-ENDLIST")
+        body = ("\n".join(lines) + "\n").encode("utf-8")
+        sid = _registry.put_inline(body)
+        duration_ms = int(sum(max(0.0, float(seg.duration or 0.0)) for _, seg in rows) * 1000)
+        return f"{base}/m/{sid}.m3u8", clip_start, duration_ms
+
+    def preview_index(self, playlist_url: str, target_ms: int) -> Tuple[int, int]:
+        """返回目标时间所在分片的下标与该分片起点（毫秒），不发网络请求。"""
+        state = _hls_state_for_key(str(playlist_url or ""))
+        if state is None or not state.segments:
+            return -1, 0
+        target = max(0, int(target_ms or 0))
+        total = 0.0
+        index, start_ms = 0, 0
+        for i, seg in enumerate(state.segments):
+            start_ms = int(total * 1000)
+            duration = max(0.0, float(seg.duration or 0.0))
+            if target < (total + duration) * 1000:
+                return i, start_ms
+            total += duration
+        return len(state.segments) - 1, start_ms
+
+    def preview_segment(self, playlist_url: str, target_ms: int) -> Tuple[bytes, int, int, int]:
+        """取目标时间所在分片的 init + 分片字节，供预览解码器从分片头解出画面。
+
+        未缓存位置直接从整片 HLS 里 seek 时，Qt/FFmpeg 会打开分片却不送帧；
+        把 init 与目标分片拼成一段独立 fMP4 交给 QMediaPlayer，就能稳定解出
+        该分片首帧。返回 (字节, 分片下标, 分片起点毫秒, 分片终点毫秒)。
+        """
+        state = _hls_state_for_key(str(playlist_url or ""))
+        if state is None or not state.segments:
+            return b"", -1, 0, 0
+        index, start_ms = self.preview_index(playlist_url, target_ms)
+        if index < 0:
+            return b"", -1, 0, 0
+        seg = state.segments[index]
+        duration_ms = int(max(0.0, float(seg.duration or 0.0)) * 1000)
+        init = b""
+        if state.map_uri:
+            init, _ = _load_segment(state.map_uri, state.headers, state.key, -1)
+        body, _ = _load_segment(seg.url, state.headers, state.key, index)
+        return init + body, index, start_ms, start_ms + duration_ms
+
     def hls_buffered_ms(self, playlist_url: str) -> int:
+
         """返回某条 HLS 播放列表已连续预取到的时长（毫秒）。
 
         主列表没有分片，按 alias 找到实际播放/预取的子列表；否则进度条会

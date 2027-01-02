@@ -15,7 +15,8 @@ import re
 import time
 from typing import List, Optional
 
-from PySide6.QtCore import (QEvent, QPoint, QRect, QSize, QSizeF, Qt, QTimer, QUrl, Signal)
+from PySide6.QtCore import (QBuffer, QByteArray, QEvent, QPoint, QRect, QSize, QSizeF, Qt, QTimer,
+                            QUrl, Signal)
 from PySide6.QtGui import (QColor, QFont, QKeySequence, QLinearGradient, QPainter,
                           QPainterPath, QPen, QPixmap, QShortcut)
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
@@ -205,7 +206,7 @@ def video_orientation(iw: int, ih: int) -> str:
 
 
 class SeekPreview(QWidget):
-    """进度条上方的当前帧预览卡：圆角画面 + 时间标签 + 方向标记。"""
+    """进度条上方的当前帧预览卡：圆角画面 + 时间标签。"""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -214,7 +215,6 @@ class SeekPreview(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self._image = None
         self._time = 0
-        self._orientation = "横屏"
         self._has_frame = False
         self._message = "正在取帧…"
         self.setFixedSize(160, 90)
@@ -244,7 +244,6 @@ class SeekPreview(QWidget):
         if size != self.size():
             self.setFixedSize(size)
         self._image = image
-        self._orientation = video_orientation(image.width(), image.height())
         self._has_frame = True
         self._message = ""
         self.update()
@@ -312,22 +311,6 @@ class SeekPreview(QWidget):
         p.drawRoundedRect(tag, 5, 5)
         p.setPen(QColor("#ffffff"))
         p.drawText(tag, Qt.AlignCenter, label)
-
-        # 方向标记：竖屏/横屏直接标在右上角，用户一眼能看出预览方向。
-        if self._has_frame:
-            of = p.font()
-            of.setPixelSize(10)
-            of.setBold(False)
-            p.setFont(of)
-            ofm = p.fontMetrics()
-            ow = ofm.horizontalAdvance(self._orientation) + 10
-            oh = ofm.height() + 2
-            otag = QRect(body.right() - ow - 6, body.y() + 6, ow, oh)
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(0, 0, 0, 150))
-            p.drawRoundedRect(otag, 4, 4)
-            p.setPen(QColor(220, 230, 245, 230))
-            p.drawText(otag, Qt.AlignCenter, self._orientation)
 
         p.setPen(QPen(QColor(255, 255, 255, 55), 1))
         p.setBrush(Qt.NoBrush)
@@ -1332,6 +1315,10 @@ class PlayerPage(QWidget):
         self._preview_player.mediaStatusChanged.connect(self._on_preview_status)
         self._preview_player.errorOccurred.connect(self._on_preview_error)
         self._preview_source_url = ""
+        self._preview_playlist_url = ""
+        self._preview_clip_url = ""
+        self._preview_clip_start = 0
+        self._preview_clip_end = 0
         self._preview_ready = False
         self._preview_waiting = False
         self._preview_target = 0
@@ -1343,8 +1330,13 @@ class PlayerPage(QWidget):
         self._preview_timer.timeout.connect(self._request_preview_frame)
         self._preview_timeout = QTimer(self)
         self._preview_timeout.setSingleShot(True)
-        self._preview_timeout.setInterval(3500)
+        self._preview_timeout.setInterval(6000)
         self._preview_timeout.timeout.connect(self._on_preview_timeout)
+        self._preview_buf: Optional[QBuffer] = None
+        self._preview_buf_index = -1
+        self._preview_buf_start = 0
+        self._preview_buf_pending = -1
+        self._preview_buf_token = 0
 
         # 自动隐藏
         self._hide_timer = QTimer(self)
@@ -2072,7 +2064,11 @@ class PlayerPage(QWidget):
         elif os.path.exists(url):
             url = QUrl.fromLocalFile(url).toString()
 
+        self._preview_playlist_url = self._cache_key
         self._preview_source_url = str(url or "")
+        self._preview_clip_url = ""
+        self._preview_clip_start = 0
+        self._preview_clip_end = 0
         self.player.setSource(QUrl(url))  # QUrl 可接受字符串
         self.player.setVideoOutput(self.canvas.sink)
         self.canvas.arm()
@@ -2132,6 +2128,8 @@ class PlayerPage(QWidget):
     def _on_seek_hover_end(self) -> None:
         self._preview_timer.stop()
         self._preview_timeout.stop()
+        if self._preview_player.playbackState() == QMediaPlayer.PlayingState:
+            self._preview_player.pause()
         self.seek_preview.hide()
         self.seek_preview.clear_frame()
         self._release_controls()
@@ -2153,20 +2151,34 @@ class PlayerPage(QWidget):
         if not self.seek_preview.isVisible():
             return
         target = max(0, min(int(self.seek_preview.time_ms()), self.controls.seek.maximum - 1))
+        if self._preview_playlist_url:
+            index, _start = StreamServer.instance().preview_index(
+                self._preview_playlist_url, target)
+            if index >= 0:
+                self._preview_target = target
+                self._preview_expect = 0
+                self._preview_timeout.start()
+                if index == self._preview_buf_index and self._preview_buf is not None:
+                    # 同一分片首帧已经解出，移动鼠标不必重复起解码器。
+                    return
+                self._start_preview_fetch(index, target)
+                return
+        # 本地文件或非 HLS 源：原播放器直接 seek 后短暂播放即可出帧。
         self._preview_target = target
         self._preview_expect = target
         self._preview_timeout.start()
         if self._preview_ready:
-            self._preview_player.pause()
             self._preview_player.setPosition(target)
+            if self._preview_player.playbackState() != QMediaPlayer.PlayingState:
+                self._preview_player.play()
             return
-        # 首次 hover 时预览解码器还没冷启动完：先记下目标，Loaded 后再 seek。
         self._preview_waiting = True
         self._arm_preview()
 
     def _arm_preview(self) -> None:
         url = self._preview_source_url
         if not url or not self.isVisible():
+            self._preview_waiting = False
             return
         qurl = QUrl(url)
         if self._preview_player.source().toString() == qurl.toString():
@@ -2175,8 +2187,62 @@ class PlayerPage(QWidget):
         self._preview_ready = False
         self._preview_player.stop()
         self._preview_player.setSource(qurl)
-        # 以播放态完成解复用，LoadedMedia 后立刻暂停；预览播放器没有音频输出，不会出声。
         self._preview_player.play()
+
+    def _start_preview_fetch(self, index: int, target: int) -> None:
+        """后台取目标分片的 init+分片字节，再用 QBuffer 解出分片首帧。
+
+        远端 HLS 未缓存位置不能交给 QMediaPlayer 直接 seek：FFmpeg 会打开
+        目标分片却不送帧。把分片当独立 fMP4 从头发给解码器，就能稳定出画面。
+        """
+        if self._preview_buf_pending == index:
+            return
+        self._preview_buf_pending = index
+        self._preview_buf_token += 1
+        token = self._preview_buf_token
+        playlist = self._preview_playlist_url
+        self._preview_ready = False
+        self.seek_preview.clear_frame()
+        run_async(
+            lambda: StreamServer.instance().preview_segment(playlist, target),
+            lambda result: self._on_preview_segment(token, result),
+            lambda error: self._on_preview_segment_error(token, error),
+        )
+
+    def _on_preview_segment(self, token: int, result) -> None:
+        if token != self._preview_buf_token or not self.seek_preview.isVisible():
+            return
+        data, index, start, _end = result or (b"", -1, 0, 0)
+        self._preview_buf_pending = -1
+        if not data or index < 0:
+            self._on_preview_segment_error(token, "empty segment")
+            return
+        desired, _ = StreamServer.instance().preview_index(
+            self._preview_playlist_url, int(self._preview_target))
+        if desired >= 0 and desired != index:
+            return
+        buf = QBuffer()
+        buf.setData(QByteArray(data))
+        buf.open(QBuffer.ReadOnly)
+        self._preview_buf = buf
+        self._preview_buf_index = index
+        self._preview_buf_start = int(start)
+        self._preview_ready = True
+        self._preview_expect = 0
+        self._preview_player.stop()
+        self._preview_player.setSourceDevice(
+            buf, QUrl(f"preview-segment-{index}.mp4"))
+        self._preview_player.play()
+
+    def _on_preview_segment_error(self, token: int, _error: str) -> None:
+        if token != self._preview_buf_token:
+            return
+        self._preview_buf_pending = -1
+        self._preview_ready = False
+        self._preview_timeout.stop()
+        if self.seek_preview.isVisible():
+            self.seek_preview.clear_frame()
+            self.seek_preview.set_unavailable()
 
     def _on_preview_status(self, status) -> None:
         if status not in (QMediaPlayer.LoadedMedia, QMediaPlayer.BufferedMedia):
@@ -2184,12 +2250,16 @@ class PlayerPage(QWidget):
                 self._preview_ready = False
                 self._preview_waiting = False
             return
+        if getattr(self, "_preview_buf", None) is not None:
+            # QBuffer 的预览必须保持播放态走到首帧；暂停会停在无画面状态。
+            return
         if self._preview_player.playbackState() == QMediaPlayer.PlayingState:
             self._preview_player.pause()
         self._preview_ready = True
         if self._preview_waiting:
             self._preview_waiting = False
             self._preview_player.setPosition(self._preview_target)
+            self._preview_player.play()
 
     def _on_preview_frame(self, frame) -> None:
         if not self.seek_preview.isVisible() or not frame.isValid():
@@ -2197,20 +2267,27 @@ class PlayerPage(QWidget):
         img = frame.toImage()
         if img.isNull():
             return
-        # 冷启动会先送来第 0 秒的帧；和 hover 目标差太远就丢掉，避免闪错画面。
-        pos = int(self._preview_player.position())
-        if abs(pos - self._preview_expect) > 1500:
-            return
+        if getattr(self, "_preview_buf", None) is None:
+            # 冷启动会先送来第 0 秒的帧；和 hover 目标差太远就丢掉。
+            pos = int(self._preview_player.position())
+            if abs(pos - self._preview_expect) > 2200:
+                return
+        if self._preview_player.playbackState() == QMediaPlayer.PlayingState:
+            self._preview_player.pause()
         self._preview_timeout.stop()
         self.seek_preview.set_frame(img)
         self._layout_preview()
 
     def _on_preview_timeout(self) -> None:
+        if self._preview_player.playbackState() == QMediaPlayer.PlayingState:
+            self._preview_player.pause()
         if self.seek_preview.isVisible():
             self.seek_preview.set_unavailable()
 
     def _on_preview_error(self, _error, _message: str) -> None:
         # 预览只是辅助功能，取帧失败不能让正片报错或弹窗；保留占位卡即可。
+        if self._preview_player.playbackState() == QMediaPlayer.PlayingState:
+            self._preview_player.pause()
         self._preview_ready = False
         self._preview_waiting = False
         self._preview_timeout.stop()
@@ -2223,10 +2300,19 @@ class PlayerPage(QWidget):
         self.seek_preview.hide()
         self.seek_preview.clear_frame()
         self._preview_source_url = ""
+        self._preview_playlist_url = ""
+        self._preview_clip_url = ""
+        self._preview_clip_start = 0
+        self._preview_clip_end = 0
         self._preview_ready = False
         self._preview_waiting = False
         self._preview_target = 0
         self._preview_expect = 0
+        self._preview_buf_token += 1
+        self._preview_buf_pending = -1
+        self._preview_buf_index = -1
+        self._preview_buf_start = 0
+        self._preview_buf = None
         self._preview_player.stop()
         self._preview_player.setSource(QUrl())
 
