@@ -15,7 +15,7 @@ import re
 import time
 from typing import List, Optional
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QSize, QSizeF, Qt, QTimer, Signal
+from PySide6.QtCore import (QEvent, QPoint, QRect, QSize, QSizeF, Qt, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QColor, QFont, QKeySequence, QLinearGradient, QPainter,
                           QPainterPath, QPen, QPixmap, QShortcut)
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
@@ -134,6 +134,18 @@ class VideoCanvas(QWidget):
         self._accept_frames = True
         self._first_frame = True
 
+    def frame_size(self) -> QSize:
+        img = self._image
+        if img is None or img.isNull():
+            return QSize()
+        return QSize(img.width(), img.height())
+
+    def orientation(self) -> str:
+        size = self.frame_size()
+        if not size.isValid():
+            return "横屏"
+        return video_orientation(size.width(), size.height())
+
     def _on_frame(self, frame) -> None:
         if not self._accept_frames or not frame.isValid():
             return
@@ -171,6 +183,156 @@ def fmt_ms(ms: int) -> str:
     sec = ms // 1000
     h, m, s = sec // 3600, (sec % 3600) // 60, sec % 60
     return f"{h:d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+# 进度条悬浮预览：横屏限宽、竖屏限高，两种方向都保持原片比例。
+PREVIEW_MAX_W = 240
+PREVIEW_MAX_H = 200
+
+
+def preview_box_size(iw: int, ih: int, max_w: int = PREVIEW_MAX_W,
+                     max_h: int = PREVIEW_MAX_H) -> QSize:
+    """按视频帧实际宽高算出预览卡尺寸；竖屏不会被拉成横条。"""
+    iw, ih = int(iw or 0), int(ih or 0)
+    if iw <= 0 or ih <= 0:
+        return QSize(160, 90)
+    scale = min(float(max_w) / iw, float(max_h) / ih)
+    return QSize(max(56, int(round(iw * scale))), max(32, int(round(ih * scale))))
+
+
+def video_orientation(iw: int, ih: int) -> str:
+    return "竖屏" if int(ih or 0) > int(iw or 0) else "横屏"
+
+
+class SeekPreview(QWidget):
+    """进度条上方的当前帧预览卡：圆角画面 + 时间标签 + 方向标记。"""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self._image = None
+        self._time = 0
+        self._orientation = "横屏"
+        self._has_frame = False
+        self._message = "正在取帧…"
+        self.setFixedSize(160, 90)
+        self.hide()
+
+    def set_time(self, ms: int) -> None:
+        self._time = max(0, int(ms or 0))
+        self.update()
+
+    def time_ms(self) -> int:
+        return self._time
+
+    def set_placeholder(self, size: QSize) -> None:
+        """还没取到帧时先按正片方向占位，避免预览卡忽大忽小。"""
+        if size and size.isValid() and size != self.size():
+            self.setFixedSize(size)
+        if self._has_frame:
+            self._image = None
+            self._has_frame = False
+        self._message = "正在取帧…"
+        self.update()
+
+    def set_frame(self, image) -> None:
+        if image is None or image.isNull():
+            return
+        size = preview_box_size(image.width(), image.height())
+        if size != self.size():
+            self.setFixedSize(size)
+        self._image = image
+        self._orientation = video_orientation(image.width(), image.height())
+        self._has_frame = True
+        self._message = ""
+        self.update()
+
+    def set_unavailable(self) -> None:
+        if not self._has_frame:
+            self._message = "预览不可用"
+            self.update()
+
+    def clear_frame(self) -> None:
+        self._image = None
+        self._has_frame = False
+        self._message = "正在取帧…"
+        self.update()
+
+    def paintEvent(self, ev) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        outer = self.rect().adjusted(0, 0, -1, -1)
+        body = outer.adjusted(4, 4, -4, -4)
+        if body.width() <= 2 or body.height() <= 2:
+            p.end()
+            return
+
+        # 阴影 + 底板
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(0, 0, 0, 110))
+        p.drawRoundedRect(body.translated(0, 3), 9, 9)
+        p.setBrush(QColor(6, 8, 12, 238))
+
+        clip = QPainterPath()
+        clip.addRoundedRect(body, 8, 8)
+        p.setClipPath(clip)
+        p.fillRect(body, QColor(6, 8, 12, 238))
+
+        if self._image is not None and not self._image.isNull():
+            iw, ih = self._image.width(), self._image.height()
+            if iw > 0 and ih > 0:
+                scale = min(body.width() / iw, body.height() / ih)
+                tw, th = max(1, int(iw * scale)), max(1, int(ih * scale))
+                target = QRect(body.x() + (body.width() - tw) // 2,
+                               body.y() + (body.height() - th) // 2, tw, th)
+                p.drawImage(target, self._image)
+        else:
+            p.setPen(QColor(210, 220, 235, 190))
+            f = p.font()
+            f.setPixelSize(12)
+            p.setFont(f)
+            p.drawText(body, Qt.AlignCenter, self._message or "正在取帧…")
+        p.setClipping(False)
+
+        # 时间标签：贴着预览卡左下角，和 B 站一致。
+        label = fmt_ms(self._time)
+        f = p.font()
+        f.setPixelSize(11)
+        f.setBold(True)
+        p.setFont(f)
+        fm = p.fontMetrics()
+        tw = fm.horizontalAdvance(label) + 12
+        th = fm.height() + 2
+        tag = QRect(body.x() + 6, body.bottom() - th - 5, tw, th)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(0, 0, 0, 190))
+        p.drawRoundedRect(tag, 5, 5)
+        p.setPen(QColor("#ffffff"))
+        p.drawText(tag, Qt.AlignCenter, label)
+
+        # 方向标记：竖屏/横屏直接标在右上角，用户一眼能看出预览方向。
+        if self._has_frame:
+            of = p.font()
+            of.setPixelSize(10)
+            of.setBold(False)
+            p.setFont(of)
+            ofm = p.fontMetrics()
+            ow = ofm.horizontalAdvance(self._orientation) + 10
+            oh = ofm.height() + 2
+            otag = QRect(body.right() - ow - 6, body.y() + 6, ow, oh)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(0, 0, 0, 150))
+            p.drawRoundedRect(otag, 4, 4)
+            p.setPen(QColor(220, 230, 245, 230))
+            p.drawText(otag, Qt.AlignCenter, self._orientation)
+
+        p.setPen(QPen(QColor(255, 255, 255, 55), 1))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(body, 8, 8)
+        p.end()
 
 
 class CenterAction(QWidget):
@@ -379,6 +541,8 @@ class SeekBar(QWidget):
 
     seeked = Signal(int)
     scrubbing = Signal(bool)
+    hoverAt = Signal(int, int)
+    hoverEnded = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -431,18 +595,27 @@ class SeekBar(QWidget):
     def mousePressEvent(self, ev) -> None:  # noqa: N802
         if ev.button() == Qt.LeftButton and self.maximum > 0:
             self._drag = True
+            self._hover = True
             self.value = self._x_to_value(ev.position().x())
             self.scrubbing.emit(True)
+            self.hoverAt.emit(self.value, int(ev.position().x()))
             self.update()
 
     def mouseMoveEvent(self, ev) -> None:  # noqa: N802
         self._hover = True
         if self._drag:
             self.value = self._x_to_value(ev.position().x())
+            if self.maximum > 0:
+                self.hoverAt.emit(self.value, int(ev.position().x()))
+        elif self.maximum > 0:
+            self.hoverAt.emit(self._x_to_value(ev.position().x()), int(ev.position().x()))
         self.update()
 
     def leaveEvent(self, ev) -> None:  # noqa: N802
         self._hover = False
+        # 拖动时 Qt 会保持鼠标抓取，即使指针移出进度条也不该把预览收掉。
+        if not self._drag:
+            self.hoverEnded.emit()
         self.update()
 
     def mouseReleaseEvent(self, ev) -> None:  # noqa: N802
@@ -451,6 +624,8 @@ class SeekBar(QWidget):
             self.value = self._x_to_value(ev.position().x())
             self.scrubbing.emit(False)
             self.seeked.emit(self.value)
+            if not self.rect().contains(ev.position().toPoint()):
+                self.hoverEnded.emit()
             self.update()
 
     def paintEvent(self, ev) -> None:  # noqa: N802
@@ -1101,6 +1276,12 @@ class PlayerPage(QWidget):
         self.controls.line_box.currentIndexChanged.connect(self._on_line_changed)
         self.controls.seek.scrubbing.connect(self._on_scrub)
         self.controls.seek.seeked.connect(lambda _v: setattr(self, "_dragging", False))
+        self.controls.seek.hoverAt.connect(self._on_seek_hover)
+        self.controls.seek.hoverEnded.connect(self._on_seek_hover_end)
+
+        # 进度条悬浮帧预览：独立解码器 + 画布上层预览卡。
+        self.seek_preview = SeekPreview(self.stage)
+        self.seek_preview.hide()
 
         # 提示 / 重试
         self.hint = QLabel("", self.stage)
@@ -1141,6 +1322,29 @@ class PlayerPage(QWidget):
         self.player.mediaStatusChanged.connect(self._on_media_status)
         self.player.bufferProgressChanged.connect(self._sync_buffer)
         self.player.errorOccurred.connect(self._on_error)
+
+        # 预览帧解码器：独立 QMediaPlayer（不出声、不接管主视频），只在进度条 hover
+        # 时 seek 到目标时间取一帧；和主播放器解耦，不会因为预览把正片拖走。
+        self._preview_player = QMediaPlayer(self)
+        self._preview_sink = QVideoSink(self)
+        self._preview_player.setVideoOutput(self._preview_sink)
+        self._preview_sink.videoFrameChanged.connect(self._on_preview_frame)
+        self._preview_player.mediaStatusChanged.connect(self._on_preview_status)
+        self._preview_player.errorOccurred.connect(self._on_preview_error)
+        self._preview_source_url = ""
+        self._preview_ready = False
+        self._preview_waiting = False
+        self._preview_target = 0
+        self._preview_expect = 0
+        self._preview_x = 0
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(90)
+        self._preview_timer.timeout.connect(self._request_preview_frame)
+        self._preview_timeout = QTimer(self)
+        self._preview_timeout.setSingleShot(True)
+        self._preview_timeout.setInterval(3500)
+        self._preview_timeout.timeout.connect(self._on_preview_timeout)
 
         # 自动隐藏
         self._hide_timer = QTimer(self)
@@ -1524,6 +1728,7 @@ class PlayerPage(QWidget):
         self.controls.seek.set_range(0)
         self.controls.seek.set_value(0)
         self.controls.seek.set_buffered([])
+        self._reset_preview()
         self._cache_key = ""
         self._local_media = False
         self.controls.set_times(0, 0)
@@ -1543,6 +1748,9 @@ class PlayerPage(QWidget):
         if self.detail and self.source_id and not self._preview_mode:
             _save_playback_pref(self.detail.title, self.source_id)
         self._apply_pending_seek()
+        # 正片首帧后再预热预览解码器，避免起播阶段多开一路连接抢带宽。
+        if self._preview_source_url:
+            QTimer.singleShot(260, self._arm_preview)
 
     def _sync_center(self) -> None:
         """中央图标：加载 > 暂停；错误卡片显示时不叠播放图标。
@@ -1862,11 +2070,9 @@ class PlayerPage(QWidget):
             except Exception:  # noqa: BLE001
                 pass
         elif os.path.exists(url):
-            from PySide6.QtCore import QUrl
-
             url = QUrl.fromLocalFile(url).toString()
-        from PySide6.QtCore import QUrl
 
+        self._preview_source_url = str(url or "")
         self.player.setSource(QUrl(url))  # QUrl 可接受字符串
         self.player.setVideoOutput(self.canvas.sink)
         self.canvas.arm()
@@ -1903,6 +2109,126 @@ class PlayerPage(QWidget):
     def _on_scrub(self, on: bool) -> None:
         self._dragging = on
         self._show_controls()
+
+    # --------------------------------------------------------- 进度条帧预览
+    def _on_seek_hover(self, value: int, x: int) -> None:
+        if self.controls.seek.maximum <= 0:
+            self._on_seek_hover_end()
+            return
+        self._show_controls()
+        self._hide_timer.stop()
+        self._preview_x = int(x)
+        value = max(0, min(int(value), self.controls.seek.maximum - 1))
+        self.seek_preview.set_time(value)
+        if not self.seek_preview.isVisible():
+            size = self.canvas.frame_size()
+            self.seek_preview.set_placeholder(
+                preview_box_size(size.width(), size.height()) if size.isValid() else QSize(160, 90))
+            self.seek_preview.show()
+        self._layout_preview()
+        self.seek_preview.raise_()
+        self._preview_timer.start()
+
+    def _on_seek_hover_end(self) -> None:
+        self._preview_timer.stop()
+        self._preview_timeout.stop()
+        self.seek_preview.hide()
+        self.seek_preview.clear_frame()
+        self._release_controls()
+
+    def _layout_preview(self) -> None:
+        if not self.seek_preview.isVisible():
+            return
+        seek = self.controls.seek
+        # 预览卡按鼠标在进度条上的位置居中，再夹在舞台内，避免贴边被裁掉。
+        anchor = seek.mapTo(self.stage, QPoint(int(self._preview_x), 0))
+        top = seek.mapTo(self.stage, QPoint(0, 0)).y()
+        pw, ph = self.seek_preview.width(), self.seek_preview.height()
+        x = max(8, min(anchor.x() - pw // 2, self.stage.width() - pw - 8))
+        # 预览卡底边压住控制条顶部 2px，视觉上紧贴进度条而不是浮在画面中间。
+        y = max(8, top + 2 - ph)
+        self.seek_preview.setGeometry(x, y, pw, ph)
+
+    def _request_preview_frame(self) -> None:
+        if not self.seek_preview.isVisible():
+            return
+        target = max(0, min(int(self.seek_preview.time_ms()), self.controls.seek.maximum - 1))
+        self._preview_target = target
+        self._preview_expect = target
+        self._preview_timeout.start()
+        if self._preview_ready:
+            self._preview_player.pause()
+            self._preview_player.setPosition(target)
+            return
+        # 首次 hover 时预览解码器还没冷启动完：先记下目标，Loaded 后再 seek。
+        self._preview_waiting = True
+        self._arm_preview()
+
+    def _arm_preview(self) -> None:
+        url = self._preview_source_url
+        if not url or not self.isVisible():
+            return
+        qurl = QUrl(url)
+        if self._preview_player.source().toString() == qurl.toString():
+            return
+        self.seek_preview.clear_frame()
+        self._preview_ready = False
+        self._preview_player.stop()
+        self._preview_player.setSource(qurl)
+        # 以播放态完成解复用，LoadedMedia 后立刻暂停；预览播放器没有音频输出，不会出声。
+        self._preview_player.play()
+
+    def _on_preview_status(self, status) -> None:
+        if status not in (QMediaPlayer.LoadedMedia, QMediaPlayer.BufferedMedia):
+            if status in (QMediaPlayer.InvalidMedia, QMediaPlayer.NoMedia):
+                self._preview_ready = False
+                self._preview_waiting = False
+            return
+        if self._preview_player.playbackState() == QMediaPlayer.PlayingState:
+            self._preview_player.pause()
+        self._preview_ready = True
+        if self._preview_waiting:
+            self._preview_waiting = False
+            self._preview_player.setPosition(self._preview_target)
+
+    def _on_preview_frame(self, frame) -> None:
+        if not self.seek_preview.isVisible() or not frame.isValid():
+            return
+        img = frame.toImage()
+        if img.isNull():
+            return
+        # 冷启动会先送来第 0 秒的帧；和 hover 目标差太远就丢掉，避免闪错画面。
+        pos = int(self._preview_player.position())
+        if abs(pos - self._preview_expect) > 1500:
+            return
+        self._preview_timeout.stop()
+        self.seek_preview.set_frame(img)
+        self._layout_preview()
+
+    def _on_preview_timeout(self) -> None:
+        if self.seek_preview.isVisible():
+            self.seek_preview.set_unavailable()
+
+    def _on_preview_error(self, _error, _message: str) -> None:
+        # 预览只是辅助功能，取帧失败不能让正片报错或弹窗；保留占位卡即可。
+        self._preview_ready = False
+        self._preview_waiting = False
+        self._preview_timeout.stop()
+        self.seek_preview.clear_frame()
+        self.seek_preview.set_unavailable()
+
+    def _reset_preview(self) -> None:
+        self._preview_timer.stop()
+        self._preview_timeout.stop()
+        self.seek_preview.hide()
+        self.seek_preview.clear_frame()
+        self._preview_source_url = ""
+        self._preview_ready = False
+        self._preview_waiting = False
+        self._preview_target = 0
+        self._preview_expect = 0
+        self._preview_player.stop()
+        self._preview_player.setSource(QUrl())
 
     def _set_volume(self, value: int) -> None:
         self.audio.setVolume(max(0.0, min(1.0, value / 100)))
@@ -2134,6 +2460,8 @@ class PlayerPage(QWidget):
             return
         self.controls.hide()
         self.top.hide()
+        self._preview_timer.stop()
+        self.seek_preview.hide()
         self._sync_center()
         if self._full:
             self.setCursor(Qt.BlankCursor)
@@ -2160,6 +2488,7 @@ class PlayerPage(QWidget):
             nh = max(120, self.notice.sizeHint().height())
             self.notice.setGeometry((w - nw) // 2, (h - nh) // 2, nw, nh)
             self.notice.raise_()
+        self._layout_preview()
 
     def resizeEvent(self, ev) -> None:  # noqa: N802
         super().resizeEvent(ev)
@@ -2176,6 +2505,8 @@ class PlayerPage(QWidget):
 
     def hideEvent(self, ev) -> None:  # noqa: N802
         self._click_timer.stop()
+        self._on_seek_hover_end()
+        self._preview_player.pause()
         for sc in self._shortcuts:
             sc.setEnabled(False)
         super().hideEvent(ev)
@@ -2275,6 +2606,7 @@ class PlayerPage(QWidget):
 
     def stop(self) -> None:
         self._save_progress(force=True)
+        self._reset_preview()
         self.player.stop()
         self._loading = False
 
