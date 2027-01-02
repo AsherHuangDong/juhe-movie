@@ -12,11 +12,11 @@ import html
 import json
 import os
 import re
+import tempfile
 import time
 from typing import List, Optional
 
-from PySide6.QtCore import (QBuffer, QByteArray, QEvent, QPoint, QRect, QSize, QSizeF, Qt, QTimer,
-                            QUrl, Signal)
+from PySide6.QtCore import (QEvent, QPoint, QRect, QSize, QSizeF, Qt, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QColor, QFont, QKeySequence, QLinearGradient, QPainter,
                           QPainterPath, QPen, QPixmap, QShortcut)
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
@@ -1332,11 +1332,12 @@ class PlayerPage(QWidget):
         self._preview_timeout.setSingleShot(True)
         self._preview_timeout.setInterval(6000)
         self._preview_timeout.timeout.connect(self._on_preview_timeout)
-        self._preview_buf: Optional[QBuffer] = None
-        self._preview_buf_index = -1
-        self._preview_buf_start = 0
-        self._preview_buf_pending = -1
-        self._preview_buf_token = 0
+        self._preview_temp_path = ""
+        self._preview_seg_index = -1
+        self._preview_seg_start = 0
+        self._preview_seg_pending = -1
+        self._preview_seg_token = 0
+        self._preview_seg_armed = False
 
         # 自动隐藏
         self._hide_timer = QTimer(self)
@@ -2152,14 +2153,18 @@ class PlayerPage(QWidget):
             return
         target = max(0, min(int(self.seek_preview.time_ms()), self.controls.seek.maximum - 1))
         if self._preview_playlist_url:
-            index, _start = StreamServer.instance().preview_index(
+            index, start = StreamServer.instance().preview_index(
                 self._preview_playlist_url, target)
             if index >= 0:
+                rel = max(0, target - start)
                 self._preview_target = target
-                self._preview_expect = 0
+                self._preview_expect = rel
                 self._preview_timeout.start()
-                if index == self._preview_buf_index and self._preview_buf is not None:
-                    # 同一分片首帧已经解出，移动鼠标不必重复起解码器。
+                if index == self._preview_seg_index and self._preview_temp_path:
+                    # 同一分片的本地片段已就绪：直接在片段内 seek 到鼠标时间点。
+                    self._preview_player.setPosition(rel)
+                    if self._preview_player.playbackState() != QMediaPlayer.PlayingState:
+                        self._preview_player.play()
                     return
                 self._start_preview_fetch(index, target)
                 return
@@ -2190,16 +2195,17 @@ class PlayerPage(QWidget):
         self._preview_player.play()
 
     def _start_preview_fetch(self, index: int, target: int) -> None:
-        """后台取目标分片的 init+分片字节，再用 QBuffer 解出分片首帧。
+        """后台取目标分片的 init+分片字节，写成临时 mp4 后按时间点 seek 出帧。
 
         远端 HLS 未缓存位置不能交给 QMediaPlayer 直接 seek：FFmpeg 会打开
-        目标分片却不送帧。把分片当独立 fMP4 从头发给解码器，就能稳定出画面。
+        目标分片却不送帧。把 init 与分片拼成独立 fMP4，再从分片内 seek 到
+        鼠标时间点，既能出图，也保持画面与时间标签一致。
         """
-        if self._preview_buf_pending == index:
+        if self._preview_seg_pending == index:
             return
-        self._preview_buf_pending = index
-        self._preview_buf_token += 1
-        token = self._preview_buf_token
+        self._preview_seg_pending = index
+        self._preview_seg_token += 1
+        token = self._preview_seg_token
         playlist = self._preview_playlist_url
         self._preview_ready = False
         self.seek_preview.clear_frame()
@@ -2210,10 +2216,10 @@ class PlayerPage(QWidget):
         )
 
     def _on_preview_segment(self, token: int, result) -> None:
-        if token != self._preview_buf_token or not self.seek_preview.isVisible():
+        if token != self._preview_seg_token or not self.seek_preview.isVisible():
             return
         data, index, start, _end = result or (b"", -1, 0, 0)
-        self._preview_buf_pending = -1
+        self._preview_seg_pending = -1
         if not data or index < 0:
             self._on_preview_segment_error(token, "empty segment")
             return
@@ -2221,23 +2227,32 @@ class PlayerPage(QWidget):
             self._preview_playlist_url, int(self._preview_target))
         if desired >= 0 and desired != index:
             return
-        buf = QBuffer()
-        buf.setData(QByteArray(data))
-        buf.open(QBuffer.ReadOnly)
-        self._preview_buf = buf
-        self._preview_buf_index = index
-        self._preview_buf_start = int(start)
+        folder = os.path.join(tempfile.gettempdir(), "juhe_preview")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f"segment-{index}-{token}.mp4")
+        with open(path, "wb") as fh:
+            fh.write(data)
+        old = self._preview_temp_path
+        self._preview_temp_path = path
+        if old and old != path and os.path.exists(old):
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+        self._preview_seg_index = index
+        self._preview_seg_start = int(start)
         self._preview_ready = True
-        self._preview_expect = 0
+        self._preview_seg_armed = False
+        self._preview_expect = max(0, int(self._preview_target) - self._preview_seg_start)
         self._preview_player.stop()
-        self._preview_player.setSourceDevice(
-            buf, QUrl(f"preview-segment-{index}.mp4"))
+        self._preview_player.setSource(QUrl.fromLocalFile(path))
+        self._preview_player.setPosition(self._preview_expect)
         self._preview_player.play()
 
     def _on_preview_segment_error(self, token: int, _error: str) -> None:
-        if token != self._preview_buf_token:
+        if token != self._preview_seg_token:
             return
-        self._preview_buf_pending = -1
+        self._preview_seg_pending = -1
         self._preview_ready = False
         self._preview_timeout.stop()
         if self.seek_preview.isVisible():
@@ -2250,8 +2265,13 @@ class PlayerPage(QWidget):
                 self._preview_ready = False
                 self._preview_waiting = False
             return
-        if getattr(self, "_preview_buf", None) is not None:
-            # QBuffer 的预览必须保持播放态走到首帧；暂停会停在无画面状态。
+        if getattr(self, "_preview_temp_path", ""):
+            # 临时片段文件：只在首次 Loaded 后 seek 一次，避免状态回调里反复 seek。
+            if not getattr(self, "_preview_seg_armed", False):
+                self._preview_seg_armed = True
+                self._preview_player.setPosition(self._preview_expect)
+                if self._preview_player.playbackState() != QMediaPlayer.PlayingState:
+                    self._preview_player.play()
             return
         if self._preview_player.playbackState() == QMediaPlayer.PlayingState:
             self._preview_player.pause()
@@ -2267,11 +2287,10 @@ class PlayerPage(QWidget):
         img = frame.toImage()
         if img.isNull():
             return
-        if getattr(self, "_preview_buf", None) is None:
-            # 冷启动会先送来第 0 秒的帧；和 hover 目标差太远就丢掉。
-            pos = int(self._preview_player.position())
-            if abs(pos - self._preview_expect) > 2200:
-                return
+        # 冷启动会先送来第 0 秒的帧；和 hover 目标差太远就丢掉。
+        pos = int(self._preview_player.position())
+        if abs(pos - self._preview_expect) > 120:
+            return
         if self._preview_player.playbackState() == QMediaPlayer.PlayingState:
             self._preview_player.pause()
         self._preview_timeout.stop()
@@ -2308,11 +2327,17 @@ class PlayerPage(QWidget):
         self._preview_waiting = False
         self._preview_target = 0
         self._preview_expect = 0
-        self._preview_buf_token += 1
-        self._preview_buf_pending = -1
-        self._preview_buf_index = -1
-        self._preview_buf_start = 0
-        self._preview_buf = None
+        self._preview_seg_token += 1
+        self._preview_seg_pending = -1
+        self._preview_seg_index = -1
+        self._preview_seg_start = 0
+        self._preview_seg_armed = False
+        if self._preview_temp_path and os.path.exists(self._preview_temp_path):
+            try:
+                os.remove(self._preview_temp_path)
+            except OSError:
+                pass
+        self._preview_temp_path = ""
         self._preview_player.stop()
         self._preview_player.setSource(QUrl())
 

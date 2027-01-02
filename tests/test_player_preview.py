@@ -194,54 +194,64 @@ class PreviewRequestTest(unittest.TestCase):
         self.assertEqual(page._preview_timeout.started, 1)
 
 
-class _BufferPlayer(_PreviewPlayer):
+class _FilePlayer(_PreviewPlayer):
     def __init__(self) -> None:
         super().__init__()
-        self.device = None
-        self.url = ""
+        self.source_url = ""
         self.stopped = 0
 
     def stop(self) -> None:
         self.stopped += 1
 
-    def setSourceDevice(self, device, url) -> None:
-        self.device = device
-        self.url = url.toString()
+    def setSource(self, url) -> None:
+        self.source_url = url.toString()
 
 
-class SegmentBufferPreviewTest(unittest.TestCase):
-    def test_segment_bytes_decode_from_qbuffer_without_seeking(self) -> None:
-        player = _BufferPlayer()
+class SegmentFilePreviewTest(unittest.TestCase):
+    def test_segment_bytes_write_temp_file_and_seek_inside(self) -> None:
+        player = _FilePlayer()
         page = SimpleNamespace(
-            _preview_buf_token=7,
-            _preview_buf_pending=3,
+            _preview_seg_token=7,
+            _preview_seg_pending=3,
+            _preview_temp_path="",
+            _preview_seg_index=-1,
+            _preview_seg_start=0,
             _preview_playlist_url="",
-            _preview_target=1000,
+            _preview_target=1400,
             _preview_player=player,
             _preview_ready=False,
             _preview_expect=1,
             seek_preview=SimpleNamespace(isVisible=lambda: True),
         )
         PlayerPage._on_preview_segment(page, 7, (b"segment-bytes", 3, 1000, 3000))
-        self.assertIsNotNone(page._preview_buf)
-        self.assertEqual(bytes(page._preview_buf.data()), b"segment-bytes")
-        self.assertEqual(page._preview_buf_index, 3)
-        self.assertEqual(page._preview_ready, True)
-        self.assertIs(player.device, page._preview_buf)
-        self.assertIn("preview-segment-3", player.url)
-        self.assertEqual(player.plays, 1)
+        try:
+            self.assertTrue(os.path.exists(page._preview_temp_path))
+            with open(page._preview_temp_path, "rb") as fh:
+                self.assertEqual(fh.read(), b"segment-bytes")
+            self.assertEqual(page._preview_seg_index, 3)
+            self.assertEqual(page._preview_ready, True)
+            self.assertEqual(page._preview_expect, 400)
+            self.assertIn("segment-3-7.mp4", player.source_url)
+            self.assertEqual(player.seeks, [400])
+            self.assertEqual(player.plays, 1)
+        finally:
+            if page._preview_temp_path and os.path.exists(page._preview_temp_path):
+                os.remove(page._preview_temp_path)
 
-    def test_buffer_media_stays_playing_for_first_frame(self) -> None:
+    def test_loaded_temp_file_seeks_to_hover_offset(self) -> None:
         player = _PreviewPlayer()
+        player.state = QMediaPlayer.PausedState
         page = SimpleNamespace(
             _preview_player=player,
-            _preview_buf=object(),
+            _preview_temp_path="segment.mp4",
             _preview_ready=False,
             _preview_waiting=False,
+            _preview_expect=400,
             _preview_target=42_000,
         )
         PlayerPage._on_preview_status(page, QMediaPlayer.LoadedMedia)
-        self.assertEqual(player.paused, 0, "QBuffer 暂停会停在无画面状态")
+        self.assertEqual(player.seeks, [400])
+        self.assertEqual(player.plays, 1, "临时片段暂停时无法 seek 出帧")
 
 
 class PreviewIndexTest(unittest.TestCase):
